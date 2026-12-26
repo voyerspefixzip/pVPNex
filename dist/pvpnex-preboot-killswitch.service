@@ -1,0 +1,42 @@
+[Unit]
+Description=pVPNex pre-boot kill switch (blocks egress until pvpnexd takes over)
+# Run as early as possible. DefaultDependencies=no is mandatory to avoid
+# picking up basic.target dependencies that would schedule us after network.
+DefaultDependencies=no
+# Must run before anything that brings network interfaces up, so that the
+# very first packet leaving a real NIC (DHCP, RA, resolver queries, NTP,
+# snapd telemetry, NM captive-portal probe, apt auto-update, etc.) already
+# hits a default-drop policy.
+Before=network-pre.target
+Wants=network-pre.target
+# An explicit disable removes this marker. A lost rules file must not
+# suppress the fallback while the marker exists.
+ConditionPathExists=/var/lib/pvpnex/killswitch.state
+# systemd-tmpfiles runs very early; we need /var/lib accessible.
+After=systemd-tmpfiles-setup.service nftables.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# /usr/sbin/nft is the canonical location on Debian, Ubuntu, Fedora, and
+# Arch (it's a symlink on Arch). If a distro ships nft elsewhere, this
+# unit is installed as-is and can be edited via `systemctl edit`.
+# If a missing or malformed snapshot fails, install an emergency policy
+# in one transaction. The daemon replaces it with the full policy later.
+StandardInput=data
+StandardInputText=add table inet pvpnex_killswitch
+StandardInputText=delete table inet pvpnex_killswitch
+StandardInputText=add table inet pvpnex_killswitch
+StandardInputText=add chain inet pvpnex_killswitch output { type filter hook output priority 0; policy drop; }
+StandardInputText=add chain inet pvpnex_killswitch forward { type filter hook forward priority 0; policy drop; }
+StandardInputText=add rule inet pvpnex_killswitch output oifname lo accept
+StandardInputText=add rule inet pvpnex_killswitch output udp sport 68 udp dport 67 ip daddr 255.255.255.255 accept
+ExecStart=/bin/sh -ec '/usr/sbin/nft -f /var/lib/pvpnex/preboot.nft || exec /usr/sbin/nft -f -'
+# No ExecStop: pvpnexd owns the live rules at runtime and decides when to
+# tear them down. Tearing down here would re-open the leak window when
+# pvpnexd restarts.
+
+[Install]
+WantedBy=sysinit.target

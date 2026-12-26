@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+# Debian passes "remove", RPM passes zero on final erase.
+case "$1" in remove|0) ;; *) exit 0 ;; esac
+echo 'Removing pVPNex deletes local configuration, saved credentials and caches.' >&2
+if [ -d /run/systemd/system ]; then
+    # Keep boot protection enabled until recovery succeeds. RPM scriptlets
+    # can have a private network namespace. Run recovery via the system
+    # manager so it operates on the same network as the installed daemon.
+    systemctl stop pvpnexd.service
+    recover() {
+        if [ "$1" = 0 ]; then
+            systemd-run --system --quiet --wait --collect --service-type=exec /usr/bin/pvpnexd --recover-network
+        else
+            /usr/bin/pvpnexd --recover-network
+        fi
+    }
+    if ! recover "$1"; then
+        echo "Network recovery failed. Boot units retained. Resolve the conflict and retry removal from the console." >&2
+        exit 1
+    fi
+    systemctl disable --now pvpnexd.service pvpnex-preboot-killswitch.service
+else
+    # An offline image may still contain boot links from a previous install.
+    if [ -e /etc/resolv.conf.pvpnex.bak ] || [ -e /etc/NetworkManager/conf.d/pvpnex-dns.conf ] || [ -e /var/lib/pvpnex/sysctl.state ]; then
+        echo 'Pending network recovery. Recover the installed system before removing pVPNex.' >&2
+        exit 1
+    fi
+    systemctl --root=/ disable pvpnexd.service pvpnex-preboot-killswitch.service
+fi
+rm -f /var/lib/pvpnex/killswitch.state

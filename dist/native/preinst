@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+# The old client uses the same policy routing table and manages host DNS.
+for legacy in /usr/local/bin/pvpnd /usr/bin/pvpnd \
+    /etc/systemd/system/pvpnd.service /usr/lib/systemd/system/pvpnd.service \
+    /etc/systemd/system/pvpn-preboot-killswitch.service /usr/lib/systemd/system/pvpn-preboot-killswitch.service \
+    /var/lib/pvpn/killswitch.state /etc/resolv.conf.pvpn.bak /etc/NetworkManager/conf.d/pvpn-dns.conf; do
+    if [ -e "$legacy" ] || [ -L "$legacy" ]; then
+        echo "Remove the old pVPN installation and recover its network settings first. See the migration guide." >&2
+        exit 1
+    fi
+done
+if [ -e /usr/local/bin/pvpnexd ] || [ -e /etc/systemd/system/pvpnexd.service ] || [ -e /etc/systemd/system/pvpnex-preboot-killswitch.service ]; then
+    echo "Back up any required data and remove the local installation first. Removal deletes local settings and sessions." >&2
+    exit 1
+fi
+# dpkg passes install even with residual configuration after removal.
+if [ "$1" = install ]; then
+    install -d -m 0700 -o root -g root /var/lib/pvpnex
+    touch /var/lib/pvpnex/deb-activate
+fi

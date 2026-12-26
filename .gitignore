@@ -1,0 +1,37 @@
+# Binaries
+/pvpnex
+/pvpnexd
+/pvpnexctl
+/conntest
+/screenshot
+/release/
+*.exe
+
+# Internal planning docs
+.planning/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+
+# Local data and generated files
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.log
+*.test
+*.pcap*
+*.deb
+*.rpm
+*.tar.gz
+*.zip
+session.enc
+config.toml
+__pycache__/

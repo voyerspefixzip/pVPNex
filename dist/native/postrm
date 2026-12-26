@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    # A later dpkg purge can run after a different installer has taken over.
+    # Only final package removal owns the data. RPM upgrades pass a nonzero count.
+    remove|0)
+        # Only release an empty group created by this installation.
+        gid_file=/var/lib/pvpnex/installer.gid
+        if [ -f "$gid_file" ]; then
+            gid=$(cat "$gid_file")
+            entry=$(getent group pvpnex || true)
+            case "$entry" in
+                "pvpnex:x:$gid:")
+                    groupdel pvpnex || echo 'Group still in use. Review it before reinstalling.' >&2
+                    ;;
+            esac
+        fi
+        rm -rf --one-file-system -- /var/lib/pvpnex /etc/pvpnex
+        ;;
+    *) exit 0 ;;
+esac
+if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi

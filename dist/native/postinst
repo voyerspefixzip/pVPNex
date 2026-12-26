@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+created_group=no
+if ! getent group pvpnex >/dev/null; then
+    groupadd --system pvpnex
+    created_group=yes
+fi
+install -d -m 0750 -o root -g pvpnex /etc/pvpnex
+install -d -m 0700 -o root -g root /var/lib/pvpnex
+if [ "$created_group" = yes ]; then
+    getent group pvpnex | cut -d: -f3 > /var/lib/pvpnex/installer.gid
+fi
+# Debian configure has no previous version on first install. RPM passes 1.
+case "${1:-}" in
+    configure) previous="${2:-}" ;;
+    1) previous="" ;;
+    *) previous=upgrade ;;
+esac
+if [ "$1" = configure ] && [ -f /var/lib/pvpnex/deb-activate ]; then
+    previous=""
+fi
+if [ -z "$previous" ]; then
+    echo 'Enabling pVPNex. Strict filtering may interrupt remote connections.'
+    systemctl --root=/ enable pvpnex-preboot-killswitch.service pvpnexd.service
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -n "$previous" ]; then
+        systemctl try-restart pvpnexd.service
+    elif [ "$1" = configure ] && command -v deb-systemd-invoke >/dev/null; then
+        deb-systemd-invoke start pvpnexd.service
+    else
+        systemctl start pvpnexd.service
+    fi
+fi
+if [ "$1" = configure ]; then rm -f /var/lib/pvpnex/deb-activate; fi
