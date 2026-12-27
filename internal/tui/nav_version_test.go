@@ -5,8 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/x/ansi"
 	"pvpnex/internal/config"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 func navLines(t *testing.T, app App) []string {

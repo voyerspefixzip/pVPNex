@@ -141,7 +141,7 @@ name = "Français"
 "login.session_pending" = "Vérification de la session enregistrée…"
 "login.session_offline" = "Vérification Proton indisponible. Session conservée. Nouvel essai automatique. Après un blocage DNS, redémarrez pvpnexd."
 "login.revoked" = "Proton a refusé cette session. Reconnectez-vous."
-"login.cleanup_failed" = "Session expirée. Échec du nettoyage local. Consultez le journal de pvpnexd."
+"login.cleanup_failed" = "Échec du nettoyage local. Consultez le journal de pvpnexd."
 "settings.signed_in" = "Connecté"
 
 [countries]

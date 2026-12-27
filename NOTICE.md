@@ -7,12 +7,16 @@ contributors. Existing copyright and license notices remain in effect.
 This independently maintained edition has no affiliation with Proton or
 endorsement from the original project.
 
-**Modified release 1.0.0-beta1, 2026-12-26.**
+**Modified release 1.0.0-beta2, 2026-12-27.**
 This edition uses the standalone Go module `pvpnex`, separate system paths
 and an independent release history. Changes cover VPN connectivity, DNS,
 routing, firewall policy, boot recovery, local access, account management,
-the terminal interface and installation tools. See the
-[beta1 summary](README.md#fixes-through-100-beta1) for an overview.
+the terminal interface and installation tools. This update also revises
+first-boot protection, retry handling, policy monitoring, settings
+synchronization and Go dependencies. It also guards daemon restarts
+during upgrades and retains active filtering if network restoration
+blocks removal. See the
+[release summary](README.md#release-changes) for an overview.
 
 The complete GNU General Public License version 3 is in [LICENSE](LICENSE).
 The original packaging identifies the upstream work as GPL-3.0-or-later.

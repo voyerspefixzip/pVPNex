@@ -12,11 +12,13 @@ delete table inet pvpnex_ingress
 `
 
 func buildRecoveryDeleteScript() string {
-	return buildDeleteScript() + deleteIngressScript
+	return buildDeleteScript() + deleteIngressScript + deleteUpgradeGuard
 }
 
 // Separate from the optional outbound kill switch. This table has no
 // effect on management traffic arriving on LAN interfaces.
+// Remote-initiated flows stay in the original direction on ingress even
+// after establishment. Only replies to outbound flows skip the lease sets.
 func ingressScript(l leases, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(deleteIngressScript + `table inet pvpnex_ingress {

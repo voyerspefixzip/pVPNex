@@ -16,12 +16,12 @@ if [[ -e /usr/lib/systemd/system/pvpnexd.service ]]; then
 fi
 if [[ -e $units/pvpnexd.service || -e $units/pvpnex-preboot-killswitch.service || -x /usr/local/bin/pvpnexd ]]; then
     echo 'Removing pVPNex deletes local configuration, saved credentials and caches.' >&2
-    if ! /usr/local/bin/pvpnexd --help | grep -q -- --recover-network; then
+    if ! /usr/local/bin/pvpnexd --help | grep -q -- --recover-for-removal; then
         echo 'Use the matching uninstaller for this older pvpnexd version.' >&2
         exit 1
     fi
-    if [[ -e $units/pvpnexd.service ]]; then systemctl stop pvpnexd.service; fi
-    if ! /usr/local/bin/pvpnexd --recover-network; then
+    if [[ -e $units/pvpnexd.service ]] || systemctl is-active --quiet pvpnexd.service; then systemctl stop pvpnexd.service; fi
+    if ! /usr/local/bin/pvpnexd --recover-for-removal; then
         echo "Network recovery failed. Boot units retained. Resolve the conflict and retry removal from the console." >&2
         exit 1
     fi

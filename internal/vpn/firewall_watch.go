@@ -12,7 +12,8 @@ import (
 // lock after any per-owner lock. The watchdog never takes an owner lock here.
 var firewallWriter struct {
 	sync.Mutex
-	active *FirewallPolicy
+	active    *FirewallPolicy
+	bootstrap bool
 }
 
 // Check the actual rules too. A marker alone cannot attest to the boot policy.
@@ -56,6 +57,11 @@ func GuardAppliedPolicy() error {
 		return nil
 	}
 	p := *firewallWriter.active
+	// The bounded DoH lookup temporarily adds a marked rule. Still
+	// repair a missing table or broken drop chains during the lookup.
+	if firewallWriter.bootstrap && VerifyKillSwitch() == nil {
+		return ensureBootLocked(p)
+	}
 	if VerifyKillSwitchPolicy(p) != nil {
 		p = resolveFirewallLANGrants(p)
 		if out, err := runNFTTransaction(buildReplaceScriptForPolicy(p)); err != nil {

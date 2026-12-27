@@ -1,6 +1,6 @@
 # Building and installing pVPNex
 
-**1.0.0-beta1** · [Build](#build-from-source) · [Native packages](#native-packages) ·
+**1.0.0-beta2** · [Build](#build-from-source) · [Native packages](#native-packages) ·
 [Local archive](#deploy-a-local-tar-archive) · [Upgrade](#service-upgrade) ·
 [Uninstall](#uninstall) · [Recover network access](#offline-recovery)
 
@@ -16,7 +16,7 @@ A source snapshot is sufficient. No Git history or Proton login is required.
 
 - Use Linux with GNU Make, Bash, GNU coreutils, sed, GNU tar, gzip and a
   working C compiler and development headers for the race detector.
-- Install a local Go toolchain meeting [go.mod](../go.mod). Beta1 requires
+- Install a local Go toolchain meeting [go.mod](../go.mod). This version requires
   Go 1.26.12 or newer. The build was tested on Debian 13 amd64 with Go 1.27.5.
   Make uses the local toolchain and will not fetch another version.
 - Native packaging builds DEB and RPM together on Linux x86-64. Install
@@ -66,10 +66,16 @@ make build
 `make verify` checks the module cache and dependency files, runs vet, and
 runs normal and race tests. Privileged networking tests are opt-in and
 require disposable, isolated environments. Leave their flags unset on
-the host. The three binaries should each report `1.0.0-beta1` from
+the host. The three binaries should each report `1.0.0-beta2` from
 [VERSION](../VERSION). Building them does not start a service.
 
 ### Build installation packages
+
+The native package revision defaults to 1 for each new version. For a
+packaging-only rebuild, use a higher positive integer, for example
+`PACKAGE_REVISION=2 make packages`. This changes both native filenames
+and their internal revisions. Keep previous builds in separate directories.
+Use the downloaded filenames for signed releases, which may use shorter names.
 
 Run either or both targets from the source root. For native packages use
 
@@ -150,8 +156,17 @@ installer for rollback before starting.
 
 Choose one installation method. The native package installs in `/usr/bin`.
 The local archive uses `/usr/local/bin`. Mixing them is unsupported.
-Beta1 executables report `1.0.0-beta1`. The native package version
-`1.0.0~testing.beta1-1` sorts after earlier RC packages and before 1.0.0.
+For signed releases, verify the key fingerprint independently and follow
+VERIFY.txt before extracting or installing anything. Unsigned development
+candidates are for isolated testing only. Check SHA256SUMS against a
+trusted local copy.
+The Debian distribution filename is pvpnex-local_1.0.0-beta2_amd64.deb and the RPM
+distribution filename is pvpnex-local-1.0.0-beta2.x86_64.rpm. Substitute these names
+for the local build filenames below. Import the verified RPM signing key
+before installing a signed RPM. Do not bypass signature verification.
+
+The executables report `1.0.0-beta2`. The native package version
+`1.0.0~testing.beta2-1` sorts after 1.0.0~testing.beta1-1 and before 1.0.0.
 
 From the directory containing the verified package (`release/` after a local
 build), run **one** matching command. Your package manager may need access
@@ -159,12 +174,12 @@ to repositories for dependencies.
 
 ~~~sh
 # Debian or Ubuntu
-sudo apt install ./pvpnex-local_1.0.0~testing.beta1-1_amd64.deb
+sudo apt install ./pvpnex-local_1.0.0~testing.beta2-1_amd64.deb
 ~~~
 
 ~~~sh
 # openSUSE Tumbleweed, only for an independently verified local RPM
-sudo zypper install --allow-unsigned-rpm ./pvpnex-local-1.0.0~testing.beta1-1.x86_64.rpm
+sudo zypper install ./pvpnex-local-1.0.0~testing.beta2-1.x86_64.rpm
 ~~~
 
 Fresh packages enable both units and start the daemon on a live system
@@ -237,8 +252,8 @@ Start a new login session, run `pvpnex` and sign in. For the CLI use
 
 1. Use a local console. Keep a trusted copy of the previous installer.
    Check your current settings, particularly LAN access and forwarding.
-   Close the old TUI and disconnect when ready for a network interruption.
-   Non-strict mode permits direct traffic after disconnect.
+   Close the old TUI. Leave the kill switch enabled and avoid manually
+   disconnecting in non-strict mode, which permits direct traffic.
 2. **Upgrade in place.** Install the newer [native package](#native-packages)
    with the same package manager or run the new [archive installer](#deploy-a-local-tar-archive)
    over the old archive installation. Keep the TUI, CLI and daemon together.
@@ -246,6 +261,10 @@ Start a new login session, run `pvpnex` and sign in. For the CLI use
 3. Native upgrades restart an active daemon and leave a stopped daemon
    stopped. The archive installer enables both units and restarts the
    daemon even if it was stopped. A restart interrupts a live tunnel.
+   Before restarting a running daemon, the installer temporarily blocks
+   non-loopback output and forwarding, including LAN and SSH. The new
+   daemon releases this guard after verifying the firewall or honoring
+   an explicit off setting. Off permits direct traffic.
    Check all three versions and [verify the installation](#verify-the-installation)
    before reconnecting. Reopen the matching TUI.
 4. A missing or empty `allowed_lan` in an existing file keeps LAN access
@@ -253,7 +272,11 @@ Start a new login session, run `pvpnex` and sign in. For the CLI use
    Review [LAN exceptions](../README.md#kill-switch-exceptions) and
    [VPN features](../README.md#changing-vpn-features) before connecting.
 
-If an upgrade fails, inspect `sudo journalctl -b -u pvpnexd --no-pager`
+If startup fails, the `inet pvpnex_upgrade` table may keep traffic blocked.
+Retry startup with the updated daemon from the console. Older builds cannot
+release this guard. Explicit network recovery with the updated binary
+also removes it and permits direct traffic.
+Inspect `sudo journalctl -b -u pvpnexd --no-pager`
 locally. Check service overrides and package manager errors. Restore a
 trusted compatible build using the same installation method, then verify
 the effective policy. Avoid assuming an older daemon can read newer state.
@@ -292,8 +315,10 @@ the package script can have a private network namespace. On failure, check
 the journal, conflicting interfaces and DNS backups from a local console.
 Correct the problem and retry removal. If abandoning removal, verify boot
 enablement and restart the daemon after resolving the conflict. A stopped
-daemon cannot maintain policy. A failed recovery can already have removed
-the runtime firewall if another step failed.
+daemon cannot maintain policy. If restoring DNS, routes or sysctls fails,
+the uninstaller retains active filtering. Explicit console recovery can
+still remove filtering despite a DNS conflict. Check the live rules
+before relying on protection after any failure.
 
 Independent lock files in `/run` can remain until reboot. Deleting a lock pathname can allow competing processes to hold
 different locks. Removal releases an empty group only if the installer
@@ -319,10 +344,11 @@ pvpnexd --help | grep -q -- --recover-network &&
 
 Recovery and uninstall attempt to restore DNS and sysctls and remove
 pVPNex routes and the tunnel. Once the tunnel is confirmed absent, recovery
-removes pvpnex_ingress and pvpnex_killswitch in one nftables transaction,
+removes pvpnex_ingress, pvpnex_killswitch and pvpnex_upgrade in one nftables transaction,
 then clears the boot marker. If the tunnel remains or its status is unknown,
-the firewall stays in place. Check errors before retrying. A DNS conflict can
-still leave filtering disabled, so preserve any conflicting DNS backup.
+the firewall stays in place. A DNS conflict blocks uninstall and retains
+active filtering. Explicit console recovery can still release the firewall
+in this case. Preserve any conflicting DNS backup and check all errors.
 The command targets pVPNex network state. Never flush the system ruleset.
 
 After successful recovery, traffic can leave directly. Saved preferences
@@ -365,7 +391,8 @@ network manager or a known good copy. Verify resolution before reconnecting.
   hostname. Connected refresh uses Proton DNS on pvpnex0. The probe reads
   live addresses via root-authenticated IPC or uses DoH if no daemon and
   no boot marker are present. With both resolvers blocked, API failure is
-  expected. Restore DoH and restart pvpnexd from the console to retry.
+  expected. Restore DoH access. The idle daemon retries automatically
+  with backoff. Check pvpnexctl status for bootstrap availability.
 - On error 5003 review the Proton API contract. A locally approved version
   may be supplied as a single line such as "version: 6.3.0" in the
   root-owned /var/lib/pvpnex/api-versions.yml file, mode 0600. Only a newer

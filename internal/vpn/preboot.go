@@ -150,6 +150,9 @@ func ClearPrebootKillSwitch() error {
 	if err := os.Remove(prebootStatePath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove %s: %w", prebootStatePath, err)
 	}
+	if err := fsyncDir(prebootDir); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("sync marker removal: %w", err)
+	}
 	return nil
 }
 

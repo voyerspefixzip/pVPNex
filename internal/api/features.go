@@ -11,15 +11,15 @@ import (
 func (f CertificateFeatures) Check(tier int, server *LogicalServer, flags FeatureFlags) error {
 	switch {
 	case f.PortForwarding && !f.RandomNAT:
-		return fmt.Errorf("Port Forwarding conflicts with Moderate NAT")
+		return fmt.Errorf("port forwarding conflicts with Moderate NAT")
 	case (f.PortForwarding || !f.RandomNAT) && tier <= 0:
-		return fmt.Errorf("Port Forwarding and Moderate NAT require a paid plan")
+		return fmt.Errorf("port forwarding and Moderate NAT require a paid plan")
 	case f.PortForwarding && server != nil && !server.IsP2P():
-		return fmt.Errorf("Port Forwarding requires a P2P server")
+		return fmt.Errorf("port forwarding requires a P2P server")
 	case f.PortForwarding && flags.PortForwarding != nil && !*flags.PortForwarding:
-		return fmt.Errorf("Proton disabled Port Forwarding")
+		return fmt.Errorf("port forwarding was disabled by Proton")
 	case !f.RandomNAT && flags.ModerateNAT != nil && !*flags.ModerateNAT:
-		return fmt.Errorf("Proton disabled Moderate NAT")
+		return fmt.Errorf("moderate NAT was disabled by Proton")
 	}
 	return nil
 }

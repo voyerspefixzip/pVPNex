@@ -1,6 +1,6 @@
 Name: pvpnex-local
 Version: %{pvpnex_version}
-Release: 1
+Release: %{pvpnex_revision}
 Summary: Independent Proton VPN terminal client and networking daemon
 License: GPL-3.0-only
 ExclusiveArch: x86_64

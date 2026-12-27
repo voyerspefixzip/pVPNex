@@ -5,12 +5,13 @@ import (
 	"math"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 const sidebarWidth = 24
@@ -31,6 +32,9 @@ const (
 )
 
 type ServersModel struct {
+	baseGrid      []gridEntry
+	baseList      []api.LogicalServer
+	filterErr     error
 	width, height int
 
 	vpnInfo    *api.VPNInfoResponse
@@ -100,9 +104,14 @@ func (m *ServersModel) SetSize(w, h int) {
 }
 
 func (m *ServersModel) SetServers(servers []api.LogicalServer) {
+	m.err = nil
 	m.allServers = servers
 	m.loading = false
 	m.rebuildGrid()
+	m.refilterList()
+	if m.searching {
+		m.applySearch()
+	}
 }
 
 func (m *ServersModel) SetError(err error) { m.err = err; m.loading = false }
@@ -183,6 +192,7 @@ func (m *ServersModel) rebuildGrid() {
 		})
 	}
 
+	m.baseGrid = m.grid
 	if m.gridCursor >= len(m.grid) {
 		m.gridCursor = 0
 	}
@@ -240,6 +250,7 @@ func (m *ServersModel) filterByCountry(country string) {
 	f := m.buildFilter()
 	f.Country = country
 	m.filtered = api.FilterServers(m.allServers, f, m.userTier())
+	m.baseList = m.filtered
 	m.listCountry = country
 	m.serverIdx = 0
 	m.listScrollY = 0
@@ -467,13 +478,11 @@ func (m *ServersModel) applySearch() {
 
 	if m.mode == modeServers && m.listCountry != "" {
 		// Step 2: search within the drilled-into country's server list
-		f := m.buildFilter()
-		f.Country = m.listCountry
-		all := api.FilterServers(m.allServers, f, m.userTier())
+		all := m.baseList
 		if query == "" {
 			m.filtered = all
 		} else {
-			m.filtered = m.filtered[:0]
+			m.filtered = nil
 			for _, s := range all {
 				if strings.Contains(strings.ToLower(s.Name), query) ||
 					strings.Contains(strings.ToLower(s.City), query) {
@@ -487,11 +496,12 @@ func (m *ServersModel) applySearch() {
 	}
 
 	// Step 1: search filters country cards in the grid
-	m.rebuildGrid()
+	m.grid = m.baseGrid
+	m.gridCursor, m.gridScrollY = 0, 0
 	if query == "" {
 		return
 	}
-	filtered := m.grid[:0]
+	var filtered []gridEntry
 	for _, g := range m.grid {
 		name := countryName(g.country)
 		english := i18n.CountryEnglish(isoCountry(g.country))
@@ -527,6 +537,9 @@ func (m ServersModel) View() string {
 		main = m.viewGrid()
 	}
 
+	if m.filterErr != nil {
+		main = lipgloss.JoinVertical(lipgloss.Left, StyleError.Render(i18n.T("servers.error", m.filterErr)), main)
+	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, sidebar, main)
 }
 

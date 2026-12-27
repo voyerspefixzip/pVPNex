@@ -4,9 +4,10 @@ import (
 	"errors"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"pvpnex/internal/config"
 	"pvpnex/internal/ipc"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestDaemonUnavailableRetriesWithoutLogin(t *testing.T) {

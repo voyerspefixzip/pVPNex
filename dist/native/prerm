@@ -10,9 +10,9 @@ if [ -d /run/systemd/system ]; then
     systemctl stop pvpnexd.service
     recover() {
         if [ "$1" = 0 ]; then
-            systemd-run --system --quiet --wait --collect --service-type=exec /usr/bin/pvpnexd --recover-network
+            systemd-run --system --quiet --wait --collect --service-type=exec /usr/bin/pvpnexd --recover-for-removal
         else
-            /usr/bin/pvpnexd --recover-network
+            /usr/bin/pvpnexd --recover-for-removal
         fi
     }
     if ! recover "$1"; then

@@ -143,7 +143,7 @@ name = "Deutsch"
 "login.session_pending" = "Gespeicherte Sitzung wird geprüft…"
 "login.session_offline" = "Proton nicht erreichbar. Sitzung bleibt gespeichert. Automatischer Neuversuch. Bei DNS-Problemen danach pvpnexd neu starten."
 "login.revoked" = "Proton hat die Sitzung abgelehnt. Bitte erneut anmelden."
-"login.cleanup_failed" = "Sitzung abgelaufen. Lokale Bereinigung fehlgeschlagen. pvpnexd-Protokoll prüfen."
+"login.cleanup_failed" = "Lokale Bereinigung fehlgeschlagen. pvpnexd-Protokoll prüfen."
 "settings.signed_in" = "Angemeldet"
 
 [countries]

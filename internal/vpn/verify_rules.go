@@ -62,7 +62,7 @@ func verifyKillSwitchJSONPolicy(data []byte, p FirewallPolicy) error {
 			chain = strings.Fields(line)[1]
 			continue
 		}
-		if strings.HasPrefix(line, "#") || !(strings.HasSuffix(line, " accept") || line == "drop" || strings.HasSuffix(line, " drop")) {
+		if strings.HasPrefix(line, "#") || (!strings.HasSuffix(line, " accept") && line != "drop" && !strings.HasSuffix(line, " drop")) {
 			continue
 		}
 		// nft omits redundant family checks when an IP payload fixes it.

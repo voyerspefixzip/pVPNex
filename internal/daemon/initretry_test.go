@@ -103,8 +103,8 @@ func TestInitRetry_BacksOffExponentially(t *testing.T) {
 		d.mu.RUnlock()
 	}
 
-	if seen[0] != initRetryMin {
-		t.Errorf("first backoff = %v, want %v", seen[0], initRetryMin)
+	if seen[0] != initRetryFloor {
+		t.Errorf("first backoff = %v, want %v", seen[0], initRetryFloor)
 	}
 	for i := 1; i < len(seen); i++ {
 		if seen[i] < seen[i-1] {

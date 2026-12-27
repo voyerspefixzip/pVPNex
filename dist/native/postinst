@@ -20,13 +20,28 @@ if [ "$1" = configure ] && [ -f /var/lib/pvpnex/deb-activate ]; then
     previous=""
 fi
 if [ -z "$previous" ]; then
+    if [ ! -e /etc/pvpnex/config.toml ] && [ ! -L /etc/pvpnex/config.toml ] &&
+       [ ! -e /var/lib/pvpnex/killswitch.state ]; then
+        install -m 0600 -o root -g root /dev/null /var/lib/pvpnex/killswitch.state
+        sync -f /var/lib/pvpnex
+    fi
     echo 'Enabling pVPNex. Strict filtering may interrupt remote connections.'
     systemctl --root=/ enable pvpnex-preboot-killswitch.service pvpnexd.service
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     if [ -n "$previous" ]; then
-        systemctl try-restart pvpnexd.service
+        # RPM scriptlets may be isolated from the host network. Install
+        # protection via PID 1 before the old daemon can drop its rules.
+        state=$(systemctl show -p ActiveState --value pvpnexd.service)
+        case "$state" in
+            inactive|failed|deactivating) ;;
+            active|activating|reloading|refreshing)
+                systemd-run --system --quiet --wait --collect --service-type=exec /usr/bin/pvpnexd --guard-upgrade
+                systemctl restart pvpnexd.service
+                ;;
+            *) echo "Unexpected pvpnexd state: $state" >&2; exit 1 ;;
+        esac
     elif [ "$1" = configure ] && command -v deb-systemd-invoke >/dev/null; then
         deb-systemd-invoke start pvpnexd.service
     else

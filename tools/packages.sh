@@ -3,6 +3,8 @@
 set -euo pipefail
 umask 022
 version=$1
+revision=${PACKAGE_REVISION:-1}
+[[ $revision =~ ^[1-9][0-9]*$ ]] || { echo "Invalid PACKAGE_REVISION" >&2; exit 2; }
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta)[0-9]+)?$ ]] || { echo "Supply VERSION=X.Y.Z or X.Y.Z-rcN or X.Y.Z-betaN" >&2; exit 2; }
 [[ $(go env GOOS)/$(go env GOARCH) == linux/amd64 && $(uname -m) == x86_64 ]]
 for tool in dpkg-deb rpmbuild rpm; do command -v "$tool" >/dev/null; done
@@ -24,14 +26,14 @@ install -m644 NOTICE.md "$docs/"
 bash tools/notices.sh >"$docs/THIRD_PARTY_NOTICES.txt"
 install -m644 LICENSE "$docs/copyright"
 install -m755 -t "$work/SOURCES" dist/native/{preinst,postinst,prerm,postrm}
-rpmbuild -bb --define "_buildhost localhost" --define "_topdir $work" --define "pvpnex_version $pkgver" dist/native/pvpnex.spec
-rpmfile="pvpnex-local-$pkgver-1.x86_64.rpm"
-debfile="pvpnex-local_${pkgver}-1_amd64.deb"
+rpmbuild -bb --define "_buildhost localhost" --define "_topdir $work" --define "pvpnex_version $pkgver" --define "pvpnex_revision $revision" dist/native/pvpnex.spec
+rpmfile="pvpnex-local-$pkgver-$revision.x86_64.rpm"
+debfile="pvpnex-local_${pkgver}-${revision}_amd64.deb"
 install -m644 "$work/RPMS/x86_64/$rpmfile" "release/$rpmfile"
 install -Dm755 -t "$stage/DEBIAN" dist/native/{preinst,postinst,prerm,postrm}
 cat >"$stage/DEBIAN/control" <<EOF
 Package: pvpnex-local
-Version: $pkgver-1
+Version: $pkgver-$revision
 Architecture: amd64
 Section: net
 Priority: optional

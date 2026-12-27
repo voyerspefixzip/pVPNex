@@ -33,8 +33,8 @@ const (
 	// Retry pacing after a failure, with exponential backoff. A server
 	// without port forwarding must not cost a request every few seconds
 	// for the life of the session.
-	natPMPRetryMin = 15 * time.Second
-	natPMPRetryMax = 5 * time.Minute
+	natPMPRetryFloor = 15 * time.Second
+	natPMPRetryMax   = 5 * time.Minute
 )
 
 // natPMPMapping is the subset of the NAT-PMP AddPortMapping response we use.
@@ -269,7 +269,7 @@ func (pf *PortForwarder) refresh(ctx context.Context, l *leases) (wait time.Dura
 		changed = true
 	}
 	now := time.Now()
-	wait = natPMPRetryMin
+	wait = natPMPRetryFloor
 	for i, v := range l {
 		if !now.Before(v.expires) {
 			l[i] = portLease{}
@@ -322,7 +322,7 @@ func (pf *PortForwarder) run(ctx context.Context) {
 			}
 		}
 	}()
-	backoff := natPMPRetryMin
+	backoff := natPMPRetryFloor
 	for ctx.Err() == nil {
 		wait, changed := pf.refresh(ctx, &current)
 		if ctx.Err() != nil || pf.isStopped() {
@@ -348,7 +348,7 @@ func (pf *PortForwarder) run(ctx context.Context) {
 			wait = backoff
 			backoff = min(backoff*2, natPMPRetryMax)
 		} else {
-			backoff = natPMPRetryMin
+			backoff = natPMPRetryFloor
 		}
 		timer := time.NewTimer(wait)
 		select {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -34,6 +35,7 @@ type StealthConfig struct {
 
 // StealthManager manages a WireGuard-over-TLS tunnel using wireguard-go userspace.
 type StealthManager struct {
+	mu      sync.RWMutex
 	tunDev  tun.Device
 	wgDev   *device.Device
 	bind    *TLSBind
@@ -55,6 +57,8 @@ func NewStealthManager() *StealthManager {
 
 // Up creates the TUN device, establishes TLS, and starts wireguard-go.
 func (m *StealthManager) Up(cfg *StealthConfig) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	port := cfg.Port
 	if port == 0 {
 		port = DefaultStealthPort
@@ -127,21 +131,29 @@ func (m *StealthManager) Up(cfg *StealthConfig) error {
 
 // Down tears down the stealth tunnel.
 func (m *StealthManager) Down() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.cleanup()
 }
 
 // IfIndex returns the TUN interface index.
 func (m *StealthManager) IfIndex() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.ifIndex
 }
 
 // Link returns the netlink.Link for the TUN interface.
 func (m *StealthManager) Link() netlink.Link {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.link
 }
 
 // Stats returns WireGuard peer stats. For stealth, we read from wireguard-go's IPC.
 func (m *StealthManager) Stats() (rxBytes, txBytes int64, lastHandshake time.Time, err error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.wgDev == nil {
 		return 0, 0, time.Time{}, fmt.Errorf("not connected")
 	}
@@ -177,6 +189,8 @@ func (m *StealthManager) Stats() (rxBytes, txBytes int64, lastHandshake time.Tim
 
 // Close releases resources.
 func (m *StealthManager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.cleanup()
 }
 
@@ -192,9 +206,10 @@ func (m *StealthManager) cleanup() error {
 
 	if m.wgDev != nil {
 		// wgDev.Close() waits for all goroutines — use a timeout to prevent hang
+		dev := m.wgDev
 		done := make(chan struct{})
 		go func() {
-			m.wgDev.Close()
+			dev.Close()
 			close(done)
 		}()
 		select {

@@ -80,18 +80,20 @@ type SettingsSetParams struct {
 // --- Response data types ---
 
 type StatusData struct {
-	APIAddresses  []string `json:"api_addresses,omitempty"`
-	State         string   `json:"state"`
-	Server        string   `json:"server,omitempty"`
-	ServerIP      string   `json:"server_ip,omitempty"`
-	Country       string   `json:"country,omitempty"`
-	EntryCountry  string   `json:"entry_country,omitempty"`
-	Protocol      string   `json:"protocol,omitempty"`
-	Duration      int64    `json:"duration_sec,omitempty"` // seconds connected
-	RxBytes       int64    `json:"rx_bytes,omitempty"`
-	TxBytes       int64    `json:"tx_bytes,omitempty"`
-	Handshake     int64    `json:"handshake_epoch,omitempty"`
-	ForwardedPort uint16   `json:"forwarded_port,omitempty"`
+	ConnectionError string   `json:"connection_error,omitempty"`
+	RouteWarning    string   `json:"route_warning,omitempty"`
+	APIAddresses    []string `json:"api_addresses,omitempty"`
+	State           string   `json:"state"`
+	Server          string   `json:"server,omitempty"`
+	ServerIP        string   `json:"server_ip,omitempty"`
+	Country         string   `json:"country,omitempty"`
+	EntryCountry    string   `json:"entry_country,omitempty"`
+	Protocol        string   `json:"protocol,omitempty"`
+	Duration        int64    `json:"duration_sec,omitempty"` // seconds connected
+	RxBytes         int64    `json:"rx_bytes,omitempty"`
+	TxBytes         int64    `json:"tx_bytes,omitempty"`
+	Handshake       int64    `json:"handshake_epoch,omitempty"`
+	ForwardedPort   uint16   `json:"forwarded_port,omitempty"`
 	// ForwardedProto is what the mapping actually covers ("TCP+UDP" or
 	// "UDP"). Empty when there is no live mapping. The UI must not claim
 	// a protocol the gateway did not grant.

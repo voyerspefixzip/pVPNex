@@ -63,10 +63,7 @@ func (s *SessionStore) loadOrCreateKey() error {
 			return fmt.Errorf("session key %s has invalid length %d (want %d)", s.keyPath, len(data), keySize)
 		}
 		copy(s.key[:], data)
-		if err := tightenSessionFile(s.keyPath); err != nil {
-			return err
-		}
-		return nil
+		return tightenSessionFile(s.keyPath)
 	}
 	if !os.IsNotExist(err) {
 		return fmt.Errorf("read session key: %w", err)

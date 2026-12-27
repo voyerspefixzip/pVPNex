@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vishvananda/netlink"
 	"pvpnex/internal/api"
+
+	"github.com/vishvananda/netlink"
 )
 
 func TestAgentCAAndRenewal(t *testing.T) {

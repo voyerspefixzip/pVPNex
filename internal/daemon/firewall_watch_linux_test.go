@@ -56,6 +56,34 @@ func TestIsolatedFirewallTransitions(t *testing.T) {
 	const rules = "/var/lib/pvpnex/preboot.nft"
 	check(d.applyStandaloneKillSwitch(true))
 	assertState("baseline", true)
+	New(cfg, api.NewClient(nil), nil).Stop()
+	assertState("non-strict service stop retains active protection", true)
+	const conflict = "/etc/resolv.conf.pvpnex.bak"
+	check(os.WriteFile(conflict, []byte("conflict"), 0600))
+	if err := vpn.RecoverForRemoval(); err == nil {
+		t.Fatal("removal ignored DNS conflict")
+	}
+	assertState("failed removal retains filtering", true)
+	check(os.Remove(conflict))
+	d.client.SetSession("fixture", "fixture", "fixture")
+	d.vpnInfo = &api.VPNInfoResponse{}
+	d.attemptError = "failed before tunnel"
+	var last ipc.StatusData
+	check(json.Unmarshal(d.cmdStatus().Data, &last))
+	if last.State != vpn.StateError.String() || last.ConnectionError != d.attemptError {
+		t.Fatal("attempt failure lost on polling")
+	}
+	d.client.SetSession("", "", "")
+	d.vpnInfo = nil
+	if r := d.cmdLogout(); !r.OK {
+		t.Fatal(r.Error)
+	}
+	d.reconcileKillSwitch()
+	assertState("non-strict logout without a tunnel", false)
+	if d.attemptError != "" {
+		t.Fatal("stale connection failure after logout")
+	}
+	check(d.applyStandaloneKillSwitch(true))
 	flush := func() {
 		if out, err := exec.Command("nft", "delete", "table", "inet", "pvpnex_killswitch").CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
@@ -126,9 +154,77 @@ func TestIsolatedFirewallTransitions(t *testing.T) {
 		t.Fatal(r.Error)
 	}
 	assertState("strict mode reactivation", true)
-	check(d.applyStandaloneKillSwitch(false))
+	beforeSave, err := os.Stat(rules)
+	check(err)
+	prev = d.configSnapshot()
+	p = ipc.SettingsUpdate{Scope: "preferences", Before: prev, Values: *prev}
+	p.Values.Connection.Reconnect = !prev.Connection.Reconnect
+	r := d.cmdSettings(ipc.MarshalData(p))
+	if !r.OK {
+		t.Fatal(r.Error)
+	}
+	var saved config.Config
+	check(json.Unmarshal(r.Data, &saved))
+	if saved.Connection.Reconnect != p.Values.Connection.Reconnect || !saved.Connection.StrictKillSwitch {
+		t.Fatal("wrong preferences snapshot")
+	}
+	afterSave, err := os.Stat(rules)
+	check(err)
+	if !os.SameFile(beforeSave, afterSave) {
+		t.Fatal("unrelated preference replaced preboot rules")
+	}
+	assertState("preference save retains active rules", true)
+	off := *d.configSnapshot()
+	off.Connection.KillSwitch = false
+	d.cfgMu.Lock()
+	d.cfg = &off
+	d.cfgMu.Unlock()
+	d.recordKillSwitchResult(os.ErrPermission)
+	d.reconcileKillSwitch()
+	if d.killSwitchFailure() != "" {
+		t.Fatal("disable not retried")
+	}
+	t.Log("watchdog retried failed disable")
 	check(vpn.GuardAppliedPolicy())
 	if vpn.PrebootStateExists() || !vpn.KillSwitchTableAbsent() {
 		t.Fatal("guard undid explicit disable")
+	}
+}
+
+func TestLocalLogoutCleanupRetry(t *testing.T) {
+	path := t.TempDir() + "/session"
+	store, err := api.NewSessionStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"/block", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Connection.KillSwitch = false
+	d := New(cfg, api.NewClient(nil), store)
+	if d.cmdLogout().OK || d.sessionNotice != "cleanup_failed" {
+		t.Fatal("missing cleanup failure")
+	}
+	d.retryLogoutCleanup()
+	if d.sessionNotice != "cleanup_failed" {
+		t.Fatal("failure cleared early")
+	}
+	if err := os.Remove(path + "/block"); err != nil {
+		t.Fatal(err)
+	}
+	d.retryLogoutCleanup()
+	if d.sessionNotice != "" || store.Exists() {
+		t.Fatal("local cleanup did not recover")
+	}
+}
+
+func TestReloadSettingsAuthorization(t *testing.T) {
+	root := ipc.PeerCredentials{}
+	if !ipcCommandAuthorized(root, "reload-settings") || ipcCommandAuthorized(root, "unknown") {
+		t.Fatal("reload must require the same role as settings")
 	}
 }

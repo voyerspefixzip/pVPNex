@@ -5,11 +5,12 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
 	"pvpnex/internal/vpn"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 type tickMsg time.Time
@@ -31,6 +32,7 @@ type StatusModel struct {
 	err            error
 	spinnerIdx     int
 
+	routeWarning         string
 	killSwitchKnown      bool
 	killSwitchConfigured bool
 	killSwitchActive     bool
@@ -98,6 +100,7 @@ func (m *StatusModel) SetConnectedFromDaemon(data *ipc.StatusData) {
 }
 
 func (m *StatusModel) setKillSwitchStatus(data *ipc.StatusData) {
+	m.routeWarning = data.RouteWarning
 	m.killSwitchKnown = true
 	m.killSwitchConfigured = data.KillSwitchConfigured
 	m.killSwitchActive = data.KillSwitchActive
@@ -105,15 +108,15 @@ func (m *StatusModel) setKillSwitchStatus(data *ipc.StatusData) {
 	m.killSwitchErr = data.KillSwitchError
 }
 
-func truncateStatusError(s string, max int) string {
+func truncateStatusError(s string, limit int) string {
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= limit {
 		return s
 	}
-	if max <= 1 {
-		return string(r[:max])
+	if limit <= 1 {
+		return string(r[:limit])
 	}
-	return string(r[:max-1]) + "…"
+	return string(r[:limit-1]) + "…"
 }
 
 func (m StatusModel) killSwitchSettingValue() string {
@@ -153,22 +156,21 @@ func (m *StatusModel) SetFromDaemonStatus(data *ipc.StatusData) {
 	m.setKillSwitchStatus(data)
 	switch state {
 	case "connecting", "reconnecting", "disconnected", "disconnecting":
-		err := m.err
 		m.SetDisconnected()
-		if state == "disconnected" {
-			m.err = err
-		}
 		m.state = state
 		if state == "connecting" || state == "reconnecting" {
 			m.serverName, m.country = data.Server, data.Country
 		}
 	case "error":
-		err := m.err
 		m.SetDisconnected()
-		if err == nil {
-			err = fmt.Errorf("%s", i18n.T("status.connection_lost"))
+		reason := data.ConnectionError
+		if reason == "" {
+			reason = i18n.T("status.connection_lost")
 		}
-		m.SetError(err)
+		m.SetError(fmt.Errorf("%s", reason))
+	default:
+		m.SetDisconnected()
+		m.SetError(fmt.Errorf("%s", i18n.T("status.connection_lost")))
 	}
 }
 
@@ -317,6 +319,9 @@ func (m StatusModel) viewConnected() string {
 		kvRow(i18n.T("status.killswitch_effective"), m.killSwitchEffectiveValue()),
 	}
 
+	if m.routeWarning != "" {
+		rows = append(rows, StyleError.Render(m.routeWarning))
+	}
 	if m.entryCountry != "" {
 		rows = append(rows,
 			kvRow(i18n.T("status.route"), fmt.Sprintf("%s %s -> %s %s",
@@ -353,9 +358,15 @@ func (m StatusModel) viewConnected() string {
 }
 
 func (m StatusModel) viewError() string {
+	reason := i18n.T("status.connection_lost")
+	if m.err != nil {
+		reason = m.err.Error()
+	}
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		StyleError.Render(i18n.T("status.failed")), "",
-		StyleNormal.Render(m.err.Error()), "",
+		StyleNormal.Render(reason), "",
+		kvRow(i18n.T("status.killswitch_setting"), m.killSwitchSettingValue()),
+		kvRow(i18n.T("status.killswitch_effective"), m.killSwitchEffectiveValue()),
 		StyleHelp.Render(i18n.T("status.help_error")),
 	)
 	box := StyleBox.Width(60).Render(content)

@@ -6,6 +6,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"pvpnex/internal/config"
 )
 
 const (
@@ -260,11 +262,24 @@ func (c *Client) UpdateSettings(update SettingsUpdate) error {
 // when applying the new values failed afterwards. Transport errors return
 // saved=false because the daemon never confirmed persistence.
 func (c *Client) UpdateSettingsResult(update SettingsUpdate) (saved bool, err error) {
+	saved, _, err = c.UpdateSettingsSnapshot(update)
+	return saved, err
+}
+
+// UpdateSettingsSnapshot returns the daemon's merge, including saved apply failures.
+func (c *Client) UpdateSettingsSnapshot(update SettingsUpdate) (bool, *config.Config, error) {
 	resp, err := c.Do("settings", update)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return settingsResponseResult(resp)
+	saved, err := settingsResponseResult(resp)
+	var cfg *config.Config
+	if saved && len(resp.Data) > 0 {
+		if decodeErr := json.Unmarshal(resp.Data, &cfg); decodeErr != nil {
+			return saved, nil, fmt.Errorf("settings response: %w", decodeErr)
+		}
+	}
+	return saved, cfg, err
 }
 
 func settingsResponseResult(resp *Response) (saved bool, err error) {

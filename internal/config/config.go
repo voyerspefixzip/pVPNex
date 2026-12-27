@@ -273,7 +273,7 @@ func (c *Config) Save() error {
 		return fmt.Errorf("invalid protocol")
 	}
 	if c.Features.PortForwarding && c.Features.ModerateNAT {
-		return fmt.Errorf("Port Forwarding conflicts with Moderate NAT")
+		return fmt.Errorf("port forwarding conflicts with Moderate NAT")
 	}
 	if err := c.validateFirewall(); err != nil {
 		return err

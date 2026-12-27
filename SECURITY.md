@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes target the latest pVPNex prerelease, currently **1.0.0-beta1**.
+Security fixes target the current pVPNex version, **1.0.0-beta2**.
 This is an independent Linux client. Its maintainers handle reports about
 this edition. The upstream pVPN project and Proton maintain their own
 software separately.
@@ -28,7 +28,7 @@ effective kill switch states.
 Remove usernames, IP addresses, hostnames and other network identifiers.
 Never attach passwords, keys, tokens, one-time codes, session files, raw
 logs or packet captures. Avoid screenshots containing account details.
-The [release summary](README.md#fixes-through-100-beta1) groups past changes
+The [release summary](README.md#release-changes) groups past changes
 by feature.
 
 ## Trust boundaries
@@ -39,8 +39,8 @@ Grant membership only to trusted VPN administrators. IPC checks peer
 credentials. The encrypted session and its key live together in a
 root-only directory. Anyone who controls the host as root can access both.
 
-Use a local console for installation and recovery. The local packages are
-unsigned. Compare checksums with a trusted independent copy and review the
+Use a local console for installation and recovery. Locally built packages are unsigned by default. For signed downloads,
+verify the fingerprint and signatures as described in VERIFY.txt. Compare checksums with a trusted independent copy and review the
 [build and verification steps](docs/BUILD.md#build-from-source). A checksum
 delivered alongside an archive cannot establish who produced it.
 
@@ -62,15 +62,22 @@ ingress policy.
   failures or other firewall managers can interrupt protection. A stopped
   daemon cannot repair policy. Treat unexpected inactivity or a warning as
   a reason to stop sensitive traffic and [check the installation](docs/BUILD.md#verify-the-installation).
-- [Offline recovery](docs/BUILD.md#offline-recovery) and removal can end
-  filtering even if another cleanup step fails. Check the result locally.
+- Stopping the daemon preserves active filtering, including in non-strict
+  mode. During an [upgrade](docs/BUILD.md#service-upgrade) of a running
+  daemon, a temporary firewall can block SSH, LAN and forwarded traffic.
+  Use a local console. If startup fails, this guard can remain active.
+- If restoring network settings fails during removal, the uninstaller
+  retains active filtering. Explicit [offline recovery](docs/BUILD.md#offline-recovery)
+  can release filtering despite a DNS conflict once tunnel removal is
+  confirmed. Check the result locally before resuming sensitive traffic.
 
 ## Network traffic
 
 **Before connecting.** API bootstrap uses DNS over HTTPS to Cloudflare,
 then Quad9 on failure. Each contacted resolver sees the source IP and the
 query for `vpn-api.proton.me`. The API uses separate hostname verification.
-There is no static API address fallback. The optional `--check-api` probe
+If bootstrap fails, the idle daemon retries with backoff using the same
+resolvers. There is no static API address fallback. The optional `--check-api` probe
 contacts Proton without signing in. It does not verify tunnel connectivity.
 
 **While connected.** WireGuard authenticates the VPN peer. Stealth adds
@@ -108,7 +115,7 @@ expire. See [ingress controls](docs/PROJECT_SPEC.md#feature-application-and-ingr
 Disconnecting, closing the TUI or stopping the daemon leaves the saved
 session in place. **Log Out** attempts remote revocation and local cleanup.
 Check any errors. If revocation is unconfirmed, review active sessions
-in your Proton account. Removing beta1 deletes local credentials without
+in your Proton account. Removing this version deletes local credentials without
 requesting remote revocation. A server-side session can outlive the files.
 
 A subsequent authenticated check can detect a revoked session. An outage
@@ -120,3 +127,17 @@ Maintainers should review the embedded Local Agent CA bundle before
 January 2032 and whenever the provider changes its chain. Verify the
 server domain and chain with a test account. See [tunnel identity and
 renewal](docs/PROJECT_SPEC.md#tunnel-and-identity).
+
+## DNS and policy monitoring limits
+
+The resolved backend checks the resolver stub, not the per-link routing
+domain table. More specific split DNS domains on other interfaces may
+take precedence. Application-managed DoH and nonstandard LAN resolvers
+are not identified by port-based DNS rules. Review trusted LAN exceptions
+and per-link DNS settings before relying on this setup.
+
+Connected status reports detected rule and route drift at monitor intervals.
+An earlier rule can be intentional. The monitor does not delete foreign rules
+or guarantee the path between samples. Do not rely on routing alone when
+filtering is disabled. IPv4 reverse-path filtering depends on the effective
+per-interface settings and does not provide IPv6 neighbor protection.

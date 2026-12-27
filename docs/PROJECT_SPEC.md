@@ -1,6 +1,6 @@
 # pVPNex architecture
 
-This document describes **1.0.0-beta1**. Three Linux programs share the
+This document describes **1.0.0-beta2**. Three Linux programs share the
 [Go module](../go.mod). The terminal UI (`pvpnex`) and CLI (`pvpnexctl`)
 send requests to a single system service (`pvpnexd`).
 See [build and recovery](BUILD.md) and [security policy](../SECURITY.md).
@@ -18,14 +18,19 @@ See [build and recovery](BUILD.md) and [security policy](../SECURITY.md).
 Native packages use `/usr/bin`. Local archive installs use `/usr/local/bin`.
 Both install the boot service and time synchronization override. The
 shipped daemon unit uses `Restart=always` and a five-second restart delay,
-subject to systemd limits. An explicit service stop suppresses restart.
+subject to systemd limits. An explicit service stop suppresses restart
+and preserves active filtering. Upgrades of a running daemon install
+a temporary nftables guard before restarting it. The replacement daemon
+releases the guard after verifying the policy or honoring an explicit
+off setting. Failed network restoration during uninstall retains filtering.
 See [upgrade](BUILD.md#service-upgrade) and [removal](BUILD.md#uninstall)
 for what persists across each operation.
 
 ## Control plane
 
 The TUI and CLI connect to pvpnexd over a Unix socket. The daemon verifies
-kernel peer credentials. Root and trusted pvpnex members share an account and
+kernel peer credentials and rechecks group membership for commands and
+event delivery. Root and trusted pvpnex members share an account and
 network policy. The daemon serializes connection changes and settings writes.
 It merges edited preferences into current disk state, preserving connection
 history and untouched LAN settings. Atomic rename publishes a new file.
@@ -47,7 +52,7 @@ The API client limits response bodies to 64 MiB.
 The daemon checks the account and server, then schedules a connection.
 Acceptance of the request only means that setup can begin. Smart mode
 starts with WireGuard and can request fresh credentials for Stealth if
-the first attempt fails. Cancellation and feature policy rejection stop
+the first attempt fails. Cancellation, failed teardown and feature policy rejection stop
 the attempt.
 
 The daemon installs tunnel ingress restrictions, creates the interface,
@@ -106,7 +111,9 @@ when available. Otherwise
 a NetworkManager configuration snippet must produce exclusive Proton DNS
 in resolv.conf. The direct backend requires a regular unmanaged file.
 Manager conflicts and DNS setup errors abort connection. The connection
-monitor rechecks resolver file contents on its ten-second tick. The kill
+monitor rechecks resolver file contents on its ten-second tick. With
+automatic reconnect enabled, resolver drift triggers a reconnect after
+safe teardown. Conflicts during restoration stop the attempt. The kill
 switch blocks off-tunnel DNS ports in output and forward chains before
 LAN exceptions, independently of polling. The direct backend
 preserves external edits and the original backup on conflict. An administrator
@@ -122,7 +129,9 @@ Ordinary unmarked traffic consults the VPN routing table before the main
 table. Transport traffic uses a separate mark. The VPN table routes IPv4
 through the tunnel and blocks public IPv6. The VPN endpoint, approved LAN
 routes and control traffic have specific handling. Other software can
-install higher-priority rules, so the host routing configuration matters.
+install higher-priority rules. The connected monitor checks routing
+policy every ten seconds even with the kill switch off. Detected drift
+produces a status warning. The monitor leaves external rules in place.
 
 The daemon derives the preset from changed preferences. A route qualifies
 only within an assigned subnet on its own up interface and an approved
@@ -165,6 +174,9 @@ The TUI sends the password only in the initial request. An existing identity
 cannot be silently replaced by a second login.
 
 Logout attempts remote revocation and local cleanup independently.
+Pending local cleanup remains visible after logout and is retried in
+the background. A failed connection attempt remains visible until
+another attempt, an explicit disconnect or logout.
 Removing the installation deletes local credentials without contacting
 the provider to revoke the session. See [session limits](../SECURITY.md#session-and-certificate-limits).
 
@@ -176,8 +188,9 @@ forwarder and old connection. A new attempt owns the connect lock until
 completion. A successful settings response confirms persistence and
 scheduling. If the daemon already wrote the configuration file but applying
 or reconnecting failed, the error response sets `saved` to true. Clients must
-advance their saved baseline to the attempted values while still showing the
-error, so discarding later cannot resurrect stale settings. An absent or
+use the merged preferences returned by the daemon for their saved
+baseline while still showing any apply error. This preserves changes
+made by another client to fields the current user did not edit. An absent or
 false `saved` means persistence is unconfirmed. If `Config.Save` renamed the
 file but failed to sync its directory, settings are still reported as saved
 with the durability error attached. The connection result arrives

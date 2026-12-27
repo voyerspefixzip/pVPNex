@@ -1,6 +1,6 @@
 # pVPNex
 
-**1.0.0-beta1** · [Build and install](docs/BUILD.md) · [Security](SECURITY.md) ·
+**1.0.0-beta2** · [Build and install](docs/BUILD.md) · [Security](SECURITY.md) ·
 [Architecture](docs/PROJECT_SPEC.md) · [Recover network access](docs/BUILD.md#offline-recovery)
 
 pVPNex is an unofficial Proton VPN client for Linux. Use `pvpnex` for the
@@ -17,7 +17,13 @@ See [NOTICE.md](NOTICE.md) for attribution and licensing.
 pVPNex is a **_vibe-coded_** distribution by GPT 6.3 Astra, use at your own risk. DO NOT use if you distrust AI generated code or if you don't want to review the code yourself.
 This repository is built mainly for my own use. The public repository doesn't show all commits.
 
-## Fixes through 1.0.0-beta1
+## Release changes
+
+This update adds first-boot protection for offline installs, automatic
+API bootstrap retries and route drift warnings. It also improves
+Stealth recovery, firewall cleanup and live settings updates. Upgrades
+of a running daemon temporarily block non-loopback output and forwarding.
+Use a local console because this includes SSH and LAN traffic.
 
 These changes cover the work on pVPNex since the fork. Some address
 issues encountered during development of this edition.
@@ -122,6 +128,10 @@ warning. An active firewall alone does not establish a VPN connection.
 | On, non-strict | Runtime filtering stops. The saved preference applies again on connection, daemon startup or boot. |
 | Off | Traffic can use the ordinary network directly. |
 
+Stopping or restarting the daemon preserves active filtering even in
+non-strict mode. Use the client's disconnect command for an intentional
+non-strict disconnect before stopping the service if you need direct access.
+
 Both kill switch options default to enabled when omitted. Strict mode only
 applies when the kill switch is on. **Ctrl+K** at login requires a running
 daemon. Disabling the kill switch can expose traffic outside the tunnel.
@@ -172,3 +182,5 @@ excludes third-party pull requests. Report sensitive issues
 This modified distribution is provided under the [GNU GPL version 3](LICENSE)
 without warranty. See [NOTICE.md](NOTICE.md) for the original credits,
 modification date and redistribution requirements.
+
+Auto Connect applies at daemon startup and session initialization. Reconnect controls subsequent recovery decisions on the current tunnel.

@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"os"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"pvpnex/internal/config"
 	"pvpnex/internal/tui"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // version is injected at build time via -ldflags "-X main.version=...".

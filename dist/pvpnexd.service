@@ -28,10 +28,11 @@ ReadWritePaths=/run/pvpnex /etc/pvpnex /var/lib/pvpnex
 
 # --- Conservative sandboxing ---
 # These are known-safe for a WireGuard-managing root daemon. Stronger
-# options (NoNewPrivileges, ProtectSystem=strict, CapabilityBoundingSet,
+# options (ProtectSystem=strict, CapabilityBoundingSet,
 # RestrictAddressFamilies) are deliberately left off because they can
 # break netlink / nftables / DNS manipulation on some systems and need
 # per-system testing.
+NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
 LockPersonality=true

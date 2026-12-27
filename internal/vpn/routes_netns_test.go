@@ -61,6 +61,17 @@ func TestNetNS_ThrowRouteForServerEndpoint(t *testing.T) {
 	if err := netlink.LinkSetUp(uplink); err != nil {
 		t.Fatalf("uplink up: %v", err)
 	}
+	direct := &netlink.Route{LinkIndex: uplink.Attrs().Index, Dst: &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}, Scope: netlink.SCOPE_LINK}
+	if err := netlink.RouteAdd(direct); err != nil {
+		t.Fatal(err)
+	}
+	if !hasDefaultRoute() {
+		t.Fatal("gatewayless direct route not detected")
+	}
+	if err := netlink.RouteDel(direct); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("gatewayless main route detected")
 	if err := netlink.RouteAdd(&netlink.Route{
 		LinkIndex: uplink.Attrs().Index,
 		Gw:        net.ParseIP("192.168.1.1"),
@@ -99,6 +110,27 @@ func TestNetNS_ThrowRouteForServerEndpoint(t *testing.T) {
 		t.Fatalf("RouteManager.Up: %v", err)
 	}
 	defer rm.Down()
+
+	if err := AuditRoutePolicy(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := netlink.NewRule()
+	foreign.Family = unix.AF_INET
+	foreign.Priority = routeBasePriority - 1
+	foreign.Table = unix.RT_TABLE_MAIN
+	if err := netlink.RuleAdd(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := AuditRoutePolicy(); err == nil {
+		t.Fatal("missed higher priority rule")
+	}
+	if err := netlink.RuleDel(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := AuditRoutePolicy(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("foreign routing rule detected and recovery verified")
 
 	// The throw route must be present, /32, and RTN_THROW.
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4,

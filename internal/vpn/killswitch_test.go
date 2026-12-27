@@ -326,7 +326,7 @@ func TestBuildReplaceScript_AtomicTableSwapSeedsAPIIPs(t *testing.T) {
 	if addIdx < 0 || delIdx < 0 || defIdx < 0 {
 		t.Fatalf("replace script missing add/delete/definition:\n%s", script)
 	}
-	if !(addIdx < delIdx && delIdx < defIdx) {
+	if addIdx >= delIdx || delIdx >= defIdx {
 		t.Errorf("replace script ordering is not add -> delete -> define:\n%s", script)
 	}
 	if strings.Count(script, "delete table") != 1 {
@@ -448,7 +448,7 @@ func TestVerifyKillSwitchJSONPolicy_ChecksRulesSetAndPriority(t *testing.T) {
 			`{"chain":{"family":"inet","table":"pvpnex_killswitch","name":"forward","type":"filter","hook":"forward","prio":0,"policy":"drop"}}`,
 		}
 		for i := 0; i < outputAccepts; i++ {
-			parts = append(parts, rule("output", true, !(includeUnconditional && i == 0)))
+			parts = append(parts, rule("output", true, !includeUnconditional || i != 0))
 		}
 		for range 5 {
 			parts = append(parts, rule("output", false, false))

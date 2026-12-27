@@ -7,14 +7,15 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
 	"pvpnex/internal/network"
 	"pvpnex/internal/vpn"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 type View int
@@ -58,8 +59,10 @@ type App struct {
 	settingsLeaveTo View
 
 	// Daemon mode (Phase 3)
-	daemonClient *ipc.Client
-	daemonMode   bool
+	daemonClient  *ipc.Client
+	daemonMode    bool
+	filterSaving  bool
+	queuedFilters *ipc.SettingsUpdate
 
 	// Standalone mode (Phase 1-2 compat)
 	client     *api.Client
@@ -91,6 +94,19 @@ type serversLoadedMsg struct {
 }
 type connectErrorMsg struct{ Err error }
 type filtersSavedMsg struct{ err error }
+
+// Keep writes in input order, coalescing rapid key presses into the
+// latest full filter snapshot while the previous request is pending.
+func (a *App) saveFilters(update ipc.SettingsUpdate) tea.Cmd {
+	if a.filterSaving {
+		a.queuedFilters = &update
+		return nil
+	}
+	a.filterSaving = true
+	client := a.daemonClient
+	return func() tea.Msg { return filtersSavedMsg{client.UpdateSettings(update)} }
+}
+
 type daemonEventMsg struct {
 	Event  *ipc.Event
 	client *ipc.Client
@@ -446,9 +462,15 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.loadServers()
 
 	case filtersSavedMsg:
-		if msg.err != nil {
-			a.servers.SetError(msg.err)
+		a.filterSaving = false
+		if next := a.queuedFilters; next != nil {
+			a.queuedFilters = nil
+			if a.authenticated && a.daemonClient != nil {
+				cmd := a.saveFilters(*next)
+				return a, cmd
+			}
 		}
+		a.servers.filterErr = msg.err
 		return a, nil
 	case serversLoadedMsg:
 		if !a.authenticated {
@@ -466,7 +488,8 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.settings, _ = a.settings.Update(msg, a.cfg, a.daemonClient)
 		// Persisted feature changes must restrict server selection even when
 		// applying or reconnecting failed afterwards.
-		if msg.saved && a.cfg != nil && a.servers.requireP2P != a.cfg.Features.PortForwarding {
+		if msg.saved && a.cfg != nil && (msg.merged != nil || a.servers.requireP2P != a.cfg.Features.PortForwarding) {
+			a.servers.LoadFilters(a.cfg)
 			a.servers.requireP2P = a.cfg.Features.PortForwarding
 			a.servers.mode = modeGrid
 			a.servers.searching = false
@@ -604,7 +627,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.servers, cmd = a.servers.Update(msg, a.cfg)
 		if a.cfg != nil && a.daemonClient != nil && (before.filterTor != a.servers.filterTor || before.filterStreaming != a.servers.filterStreaming || before.filterSecureCore != a.servers.filterSecureCore || before.filterP2P != a.servers.filterP2P) {
 			update := ipc.SettingsUpdate{Scope: "filters", Values: *a.cfg}
-			cmds = append(cmds, func() tea.Msg { return filtersSavedMsg{a.daemonClient.UpdateSettings(update)} })
+			cmds = append(cmds, a.saveFilters(update))
 		}
 		cmds = append(cmds, cmd)
 	case ViewStatus:
@@ -847,6 +870,9 @@ func (a App) handleDaemonEvent(evt *ipc.Event) (tea.Model, tea.Cmd) {
 	// A state event has no verified policy, endpoint or mapping. Keep
 	// showing progress until the daemon supplies one complete snapshot.
 	state := data.State
+	if state == "Connected" && a.status.state == "connected" && (data.Server == "" || data.Server == a.status.serverName) {
+		return a, tea.Batch(a.checkNow(), a.spin())
+	}
 	if state == "Connected" {
 		state = "Connecting"
 	}
@@ -864,6 +890,7 @@ func (a App) handleDaemonEvent(evt *ipc.Event) (tea.Model, tea.Cmd) {
 		if data.Error != "" {
 			a.status.SetError(fmt.Errorf("%s", data.Error))
 		}
+		return a, tea.Batch(a.checkNow(), a.spin())
 	}
 	return a, tea.Batch(a.nextCheck(), a.spin())
 }
@@ -997,7 +1024,7 @@ func loginState(s *ipc.StatusData) string {
 
 func (a App) nextCheck() tea.Cmd {
 	delay := 5 * time.Second
-	if a.unavailable || a.waiting == "session_pending" || (a.authenticated && a.view == ViewStatus) {
+	if a.unavailable || a.waiting == "session_pending" || (a.authenticated && a.view == ViewStatus && a.status.state != "connected" && a.status.state != "disconnected") {
 		delay = 2 * time.Second
 	}
 	id := a.watchID
@@ -1049,8 +1076,6 @@ func (a App) showSession(s *ipc.StatusData) (App, tea.Cmd) {
 		}
 		if s.SessionNotice == "revoked" {
 			a.login.SetError(fmt.Errorf("%s", i18n.T("login.revoked")))
-		} else if s.SessionNotice == "cleanup_failed" {
-			a.login.SetError(fmt.Errorf("%s", i18n.T("login.cleanup_failed")))
 		}
 		return a, tea.Batch(a.nextCheck(), a.login.Init())
 	}

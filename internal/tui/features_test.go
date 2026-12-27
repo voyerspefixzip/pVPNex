@@ -3,8 +3,9 @@ package tui
 import (
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"pvpnex/internal/config"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestPortConfirmation(t *testing.T) {

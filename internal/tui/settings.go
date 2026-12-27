@@ -7,11 +7,12 @@ import (
 	"reflect"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // settingItem.label and the entries of choices are i18n keys, looked up
@@ -171,8 +172,9 @@ type SettingsModel struct {
 // configuration file was written; err may still be non-nil when applying the
 // persisted values failed.
 type settingsAppliedMsg struct {
-	saved bool
-	err   error
+	merged *config.Config
+	saved  bool
+	err    error
 }
 
 func NewSettingsModel() SettingsModel { return SettingsModel{} }
@@ -208,6 +210,9 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 		// The daemon persisted the file. Advance the baseline even when
 		// applying failed, otherwise discarding later would restore stale
 		// values the daemon has already replaced on disk.
+		if msg.merged != nil {
+			restorePreferences(cfg, msg.merged)
+		}
 		featuresChanged := cfg != nil && m.baseline != nil && m.baseline.Features != cfg.Features
 		if cfg != nil {
 			m.baseline = copyPreferences(cfg)
@@ -344,8 +349,8 @@ func (m SettingsModel) savePreferences(cfg *config.Config, dc *ipc.Client) (Sett
 	patch := ipc.SettingsUpdate{Scope: "preferences", Before: m.baseline, Values: *copyPreferences(cfg)}
 	m.busy = true
 	return m, func() tea.Msg {
-		saved, err := dc.UpdateSettingsResult(patch)
-		return settingsAppliedMsg{saved: saved, err: err}
+		saved, merged, err := dc.UpdateSettingsSnapshot(patch)
+		return settingsAppliedMsg{saved: saved, merged: merged, err: err}
 	}
 }
 
@@ -755,18 +760,19 @@ func (m SettingsModel) renderAccountRow(labelW int) string {
 }
 
 func obfuscateUsername(username string) string {
-	if len(username) <= 6 {
+	r := []rune(username)
+	if len(r) <= 6 {
 		return username
 	}
 	show := 3
-	if len(username) > 12 {
+	if len(r) > 12 {
 		show = 4
 	}
-	hidden := len(username) - show*2
+	hidden := len(r) - show*2
 	if hidden < 1 {
 		hidden = 1
 	}
-	return username[:show] + strings.Repeat("*", hidden) + username[len(username)-show:]
+	return string(r[:show]) + strings.Repeat("*", hidden) + string(r[len(r)-show:])
 }
 
 func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInput string) string {

@@ -36,14 +36,24 @@ func ForceCleanup() {
 	}
 }
 
-// RecoverNetwork is for explicit recovery and uninstall with the daemon
-// stopped and the network lock held. Ordinary kill switch changes must
-// leave tunnel ingress protection intact.
+// RecoverNetwork is explicit console recovery with the daemon stopped
+// and the network lock held. DNS conflicts must not prevent manual unlock.
 func RecoverNetwork() error {
-	restoreErr := RestoreNetwork()
-	// A DNS restore error alone must not prevent offline firewall recovery.
+	return releaseFirewallAfterRestore(RestoreNetwork())
+}
+
+// RecoverForRemoval retains protection when the package manager must
+// abort removal and retry after a network restoration conflict.
+func RecoverForRemoval() error {
+	if err := RestoreNetwork(); err != nil {
+		return fmt.Errorf("network restoration failed, retaining firewall: %w", err)
+	}
+	return releaseFirewallAfterRestore(nil)
+}
+
+func releaseFirewallAfterRestore(restoreErr error) error {
 	// Require positive confirmation that the tunnel is gone before removing
-	// both protections in one nft transaction.
+	// all protections in one nft transaction.
 	_, err := netlink.LinkByName(InterfaceName)
 	if err == nil {
 		return errors.Join(restoreErr, fmt.Errorf("%s still exists, retaining firewall", InterfaceName))

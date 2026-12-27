@@ -132,7 +132,7 @@ func newNetworkMonitor(onChange func()) *networkMonitor {
 				// goes up and down as part of normal connect /
 				// teardown and reacting to that would cause a
 				// reconnect loop.
-				if u.Link == nil || u.Link.Attrs() == nil || u.Link.Attrs().Name == "pvpnex0" {
+				if u.Link == nil || u.Attrs() == nil || u.Link.Attrs().Name == "pvpnex0" {
 					continue
 				}
 				// Filter to events that actually matter: link

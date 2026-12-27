@@ -131,7 +131,8 @@ func TestRecoveryFirewallScope(t *testing.T) {
 		t.Fatal("ordinary kill switch changes must preserve ingress")
 	}
 	want := "add table inet pvpnex_killswitch\ndelete table inet pvpnex_killswitch\n" +
-		"add table inet pvpnex_ingress\ndelete table inet pvpnex_ingress\n"
+		"add table inet pvpnex_ingress\ndelete table inet pvpnex_ingress\n" +
+		"add table inet pvpnex_upgrade\ndelete table inet pvpnex_upgrade\n"
 	if got := buildRecoveryDeleteScript(); got != want {
 		t.Fatalf("unexpected recovery transaction: %q", got)
 	}
@@ -159,13 +160,27 @@ func TestNetNSRecoveryFirewall(t *testing.T) {
 	if err := installIngress(leases{}); err != nil {
 		t.Fatal(err)
 	}
+	for range 2 {
+		if err := GuardUpgrade(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	run(buildDeleteScript())
+	check("pvpnex_upgrade", true)
+	if err := FinishUpgrade(); err != nil {
+		t.Fatal(err)
+	}
+	check("pvpnex_upgrade", false)
+	if err := GuardUpgrade(); err != nil {
+		t.Fatal(err)
+	}
 	check("pvpnex_ingress", true)
 	for _, setup := range []string{"", "add table inet pvpnex_killswitch\n" + ingressScript(leases{}, time.Now()), ""} {
 		if setup != "" {
 			run(setup)
 		}
 		run(buildRecoveryDeleteScript())
+		check("pvpnex_upgrade", false)
 		check("pvpnex_ingress", false)
 		check("pvpnex_killswitch", false)
 		check("unrelated_recovery_test", true)

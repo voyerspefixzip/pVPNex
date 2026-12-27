@@ -135,6 +135,15 @@ func cmdStatus(client *ipc.Client) {
 	default:
 		fmt.Printf("Status: %s\n", status.State)
 	}
+	if status.RouteWarning != "" {
+		fmt.Println("Route warning:", status.RouteWarning)
+	}
+	if len(status.APIAddresses) == 0 {
+		fmt.Println("API bootstrap unavailable; waiting for retry")
+	}
+	if status.ConnectionError != "" {
+		fmt.Println("Connection error:", status.ConnectionError)
+	}
 	printKillSwitchStatus(status)
 }
 
@@ -175,12 +184,27 @@ func outputWaybar(status *ipc.StatusData) {
 		wb["text"] = "󰌾 ..."
 		wb["tooltip"] = fmt.Sprintf("pVPNex: %s", status.State)
 		wb["class"] = "connecting"
+	case "error", "Error":
+		wb["text"] = "!"
+		wb["class"] = "error"
+		wb["tooltip"] = "pVPNex: " + status.State + " " + status.ConnectionError
+	case "not_authenticated", "session_pending", "session_offline", "Disconnecting":
+		wb["class"] = strings.ToLower(status.State)
+		wb["tooltip"] = "pVPNex: " + status.State + " " + status.SessionNotice
 	case "Disconnected":
 		wb["text"] = "󰦞"
 		wb["tooltip"] = "pVPNex: Disconnected"
 		wb["class"] = "disconnected"
+	default:
+		wb["text"] = "!"
+		wb["class"] = "unknown"
+		wb["tooltip"] = "pVPNex: Unknown state"
 	}
 
+	if status.RouteWarning != "" {
+		wb["class"] = "warning"
+		wb["tooltip"] = status.RouteWarning
+	}
 	data, _ := json.Marshal(wb)
 	fmt.Println(string(data))
 }

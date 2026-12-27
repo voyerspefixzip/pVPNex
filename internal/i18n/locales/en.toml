@@ -146,7 +146,7 @@ name = "English"
 "login.session_pending" = "Verifying saved session…"
 "login.session_offline" = "Proton verification unavailable. Session retained. Retrying automatically. If DNS was blocked, restart pvpnexd after restoring access."
 "login.revoked" = "Proton rejected this session. Please sign in again."
-"login.cleanup_failed" = "Session expired. Local cleanup failed. Check the pvpnexd journal."
+"login.cleanup_failed" = "Local cleanup failed. Check the pvpnexd journal."
 "settings.signed_in" = "Signed in"
 
 [countries]

@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"pvpnex/internal/config"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestParseDNSInput_RejectsNonAddresses(t *testing.T) {

@@ -10,11 +10,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vishvananda/netlink"
 	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 	"pvpnex/internal/network"
 	"pvpnex/internal/stealth"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // State represents the VPN connection state.
@@ -59,6 +61,7 @@ type ConnectionInfo struct {
 	ForwardedPort  uint16
 	ForwardedProto string // "TCP+UDP", "UDP", or "" when unmapped
 	LastError      error
+	RouteWarning   string
 }
 
 // Connection manages the full VPN connection lifecycle.
@@ -247,6 +250,9 @@ func (c *Connection) connectSmart(ctx context.Context, server *api.LogicalServer
 		return nil
 	}
 
+	if c.State() == StateError {
+		return err
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -281,9 +287,13 @@ func (c *Connection) connectWithProtocol(ctx context.Context, server *api.Logica
 
 	err := c.doConnect(ctx, server, kp, cert, certFeatures, enableKillSwitch, protocol, customDNS, laTimeout...)
 	if err != nil {
-		cleanupErr := c.teardown(preserveOnError)
+		if cleanupErr := c.teardown(preserveOnError); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+			c.setError(err)
+			return err
+		}
 		c.setState(StateDisconnected)
-		return errors.Join(err, cleanupErr)
+		return err
 	}
 	return nil
 }
@@ -757,8 +767,7 @@ func (c *Connection) RepairKillSwitch() error {
 }
 
 // EnableReconnect enables automatic reconnection with exponential backoff.
-// Must be called before Connect. On disconnect due to error (not user-initiated),
-// the connection will automatically retry.
+// The monitor reads the preference at each recovery decision.
 func (c *Connection) EnableReconnect(enabled bool) {
 	c.mu.Lock()
 	c.reconnect = enabled
@@ -812,8 +821,13 @@ func (c *Connection) Disconnect() error {
 // switching servers even in non-strict mode.
 func (c *Connection) DisconnectForSwitch() error {
 	c.stopMonitor()
+	retryCleanup := c.State() == StateError
 	c.setState(StateDisconnecting)
-	if err := c.teardown(true); err != nil {
+	err := c.teardown(true)
+	if retryCleanup {
+		err = errors.Join(err, RestoreNetwork())
+	}
+	if err != nil {
 		c.setError(err)
 		return err
 	}
@@ -872,10 +886,15 @@ func (c *Connection) RefreshFirewallPolicy() error {
 	policy := c.ks.Policy()
 	policy.AllowedLAN = append([]string(nil), c.firewallAllowedLAN...)
 	policy.AllowDHCPv6 = c.allowDHCPv6
+	if !LANGrantsChanged(policy) && PersistenceError() == nil {
+		return nil
+	}
 	err := c.ks.EnablePolicy(policy)
 	c.lastFirewallPolicy = c.ks.Policy()
 	return err
 }
+
+func (c *Connection) reconnectEnabled() bool { c.mu.RLock(); defer c.mu.RUnlock(); return c.reconnect }
 
 // monitorConnection watches the WireGuard handshake and triggers
 // reconnection if the tunnel goes stale. A cancelable context is always
@@ -887,7 +906,6 @@ func (c *Connection) monitorConnection() {
 	c.reconnectCancel = cancel
 	done := make(chan struct{})
 	c.monitorDone = done
-	reconnect := c.reconnect
 	c.mu.Unlock()
 
 	go func() {
@@ -907,7 +925,7 @@ func (c *Connection) monitorConnection() {
 			select {
 			case err := <-terminal:
 				c.invalidateCredentials()
-				if !reconnect || errors.Is(err, errFeaturePolicy) {
+				if !c.reconnectEnabled() || errors.Is(err, errFeaturePolicy) {
 					c.setError(errors.Join(err, c.teardown(true)))
 					return
 				}
@@ -916,7 +934,7 @@ func (c *Connection) monitorConnection() {
 			case <-ctx.Done():
 				return
 			case <-c.wakeCh:
-				if !reconnect {
+				if !c.reconnectEnabled() {
 					continue
 				}
 				// System just woke up — check immediately
@@ -929,7 +947,11 @@ func (c *Connection) monitorConnection() {
 				}
 				// Wait for the network to come back (WiFi reconnect, DHCP, etc.)
 				// then check whether the tunnel survived suspend.
-				if !c.waitForNetwork(ctx, 15*time.Second) {
+				available := c.waitForNetwork(ctx, 15*time.Second)
+				if !c.reconnectEnabled() || ctx.Err() != nil {
+					continue
+				}
+				if !available {
 					log.Printf("Network unavailable after change, triggering reconnect")
 					c.setState(StateReconnecting)
 					if c.onLog != nil {
@@ -966,7 +988,20 @@ func (c *Connection) monitorConnection() {
 				if c.State() != StateConnected {
 					return
 				}
+				warning := ""
+				if err := AuditRoutePolicy(); err != nil {
+					warning = err.Error()
+				}
+				c.mu.Lock()
+				c.info.RouteWarning = warning
+				c.mu.Unlock()
 				if err := c.dnsBackend.VerifyDNS(); err != nil {
+					if c.reconnectEnabled() {
+						// doReconnect stops on ownership conflicts during teardown.
+						c.setState(StateReconnecting)
+						c.doReconnect(ctx)
+						continue
+					}
 					c.setError(errors.Join(err, c.teardown(true)))
 					return
 				}
@@ -975,7 +1010,7 @@ func (c *Connection) monitorConnection() {
 				cert, feats := c.lastCert, c.lastCertFeats
 				c.mu.RUnlock()
 				if cert != nil && cert.ExpirationTime > 0 && !now.Before(cert.ExpiresAt()) {
-					if !reconnect {
+					if !c.reconnectEnabled() {
 						c.setError(errors.Join(fmt.Errorf("VPN certificate expired"), c.teardown(true)))
 						return
 					}
@@ -1013,7 +1048,7 @@ func (c *Connection) monitorConnection() {
 						continue
 					}
 				}
-				if !reconnect {
+				if !c.reconnectEnabled() {
 					continue
 				}
 				stats, err := c.Stats()
@@ -1040,10 +1075,11 @@ func (c *Connection) monitorConnection() {
 	}()
 }
 
+var errReconnectCleanup = errors.New("reconnect cleanup failed")
+
 // doReconnect attempts to reconnect with exponential backoff.
-// It retries indefinitely until the connection succeeds or the context
-// is cancelled (user disconnect). A wake signal on wakeCh resets the
-// backoff so reconnection is attempted immediately after resume.
+// A planned certificate rotation gets one attempt even if automatic
+// reconnect is off. Automatic retries consult the live preference.
 func (c *Connection) doReconnect(ctx context.Context) {
 	c.mu.RLock()
 	server := c.lastServer
@@ -1085,11 +1121,19 @@ retryLoop:
 		default:
 		}
 
+		if attempt > 1 && !c.reconnectEnabled() {
+			c.setError(errors.New("automatic reconnect disabled"))
+			return
+		}
 		// Wait for the underlying network before burning an attempt
 		log.Printf("Reconnect: waiting for network...")
 		if !c.waitForNetwork(ctx, 30*time.Second) {
 			log.Printf("Reconnect: network still not available, retrying wait...")
 			continue
+		}
+		if attempt > 1 && !c.reconnectEnabled() {
+			c.setError(errors.New("automatic reconnect disabled"))
+			return
 		}
 		log.Printf("Reconnect: network is back")
 
@@ -1113,10 +1157,7 @@ retryLoop:
 			return
 		}
 		log.Printf("Reconnect attempt %d failed: %v", attempt, err)
-		c.mu.RLock()
-		retry := c.reconnect
-		c.mu.RUnlock()
-		if !retry || errors.Is(err, errFeaturePolicy) {
+		if !c.reconnectEnabled() || errors.Is(err, errFeaturePolicy) || errors.Is(err, errReconnectCleanup) {
 			c.setError(err)
 			return
 		}
@@ -1243,7 +1284,9 @@ func (c *Connection) reconnectAttempt(ctx context.Context, server *api.LogicalSe
 
 	if err := c.doConnect(ctx, server, kp, cert, certFeats, ks, protocol, customDNS, 15*time.Second); err != nil {
 		// Clean up partial state from failed attempt, keep kill switch
-		c.teardown(hasKillSwitch)
+		if cleanupErr := c.teardown(hasKillSwitch || ks); cleanupErr != nil {
+			return errors.Join(errReconnectCleanup, err, cleanupErr)
+		}
 		// If the reused certificate is what the server rejected, drop it
 		// so the next attempt mints a fresh one rather than replaying a
 		// bad credential forever.
@@ -1337,7 +1380,7 @@ func WaitForDefaultRoute(ctx context.Context, timeout time.Duration) bool {
 }
 
 // hasDefaultRoute checks the main routing table (254) for a default route
-// with a gateway. This is a lightweight netlink check — no traffic is sent.
+// including gateway-less point-to-point links. This is a lightweight netlink check — no traffic is sent.
 func hasDefaultRoute() bool {
 	// Filter to main table only — we don't want to match the VPN table's
 	// default route which has no gateway.
@@ -1347,10 +1390,10 @@ func hasDefaultRoute() bool {
 		return false
 	}
 	for _, r := range routes {
-		// Default route: Dst is nil or 0.0.0.0/0, and has a gateway
+		// Reject unreachable and blackhole defaults.
 		isDefault := r.Dst == nil || (r.Dst.IP.Equal(net.IPv4zero) && r.Dst.Mask != nil &&
 			net.IP(r.Dst.Mask).Equal(net.IPv4zero))
-		if isDefault && r.Gw != nil {
+		if isDefault && r.Type == unix.RTN_UNICAST && (r.LinkIndex > 0 || len(r.MultiPath) > 0) {
 			return true
 		}
 	}
@@ -1554,4 +1597,14 @@ func (c *Connection) FeatureServer() *api.LogicalServer {
 		return nil
 	}
 	return c.lastServer
+}
+
+// SetIdleProtection keeps subsequent error cleanup consistent with standalone policy.
+func (c *Connection) SetIdleProtection(enabled, strict bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.info.State == StateError {
+		c.lastKillSwitch = enabled
+		c.strictKillSwitch = strict
+	}
 }

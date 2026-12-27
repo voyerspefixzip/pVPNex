@@ -5,11 +5,12 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/x/ansi"
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func settingsLeaveTestApp(cfg *config.Config) App {

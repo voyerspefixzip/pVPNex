@@ -35,6 +35,7 @@ func (d *Daemon) clearRejectedSession() {
 	d.client.SetSession("", "", "")
 	d.mu.Lock()
 	d.vpnInfo = nil
+	d.attemptError = ""
 	d.serverList = nil
 	d.sessionNotice = "revoked"
 	d.mu.Unlock()
@@ -79,7 +80,9 @@ func (d *Daemon) expireSession(epoch uint64) {
 }
 
 func (d *Daemon) watchSessions() {
-	retry := time.NewTicker(initRetryMin)
+	var bootstrapAfter time.Time
+	delay := initRetryFloor
+	retry := time.NewTicker(initRetryFloor)
 	check := time.NewTicker(5 * time.Minute)
 	defer retry.Stop()
 	defer check.Stop()
@@ -88,6 +91,15 @@ func (d *Daemon) watchSessions() {
 		case <-d.ctx.Done():
 			return
 		case <-retry.C:
+			d.retryLogoutCleanup()
+			if len(d.client.PinnedAPIIPs()) == 0 && !time.Now().Before(bootstrapAfter) {
+				if d.retryBootstrap() {
+					bootstrapAfter = time.Now().Add(delay)
+					delay = min(2*delay, initRetryMax)
+				} else {
+					delay = initRetryFloor
+				}
+			}
 			d.retryInitSessionIfStuck()
 		case <-check.C:
 			d.checkSession()
@@ -158,4 +170,50 @@ func (d *Daemon) dropFactor() {
 		d.pending = nil
 	}
 	d.client.ClearPendingLogin()
+}
+
+func (d *Daemon) retryLogoutCleanup() {
+	if !d.connectMu.TryLock() {
+		return
+	}
+	defer d.connectMu.Unlock()
+	if !d.loginMu.TryLock() {
+		return
+	}
+	defer d.loginMu.Unlock()
+	if !d.initSessionMu.TryLock() {
+		return
+	}
+	defer d.initSessionMu.Unlock()
+	d.mu.RLock()
+	conn, notice := d.conn, d.sessionNotice
+	d.mu.RUnlock()
+	if notice != "cleanup_failed" || d.client.IsAuthenticated() {
+		return
+	}
+	if conn != nil {
+		if err := conn.Disconnect(); err != nil {
+			return
+		}
+		d.mu.Lock()
+		d.conn = nil
+		d.mu.Unlock()
+		cfg := d.configSnapshot()
+		d.runtimeOff.Store(cfg.Connection.KillSwitch && !cfg.Connection.StrictKillSwitch)
+	}
+	// A failed file deletion can outlive the connection. Never delete a
+	// replacement session, or hold the daemon state lock over disk I/O.
+	if d.store != nil && d.store.Delete() != nil {
+		return
+	}
+	if d.runtimeOff.Load() {
+		err := d.finishIdleDisconnect()
+		d.recordKillSwitchResult(err)
+		if err != nil {
+			return
+		}
+	}
+	d.mu.Lock()
+	d.sessionNotice = ""
+	d.mu.Unlock()
 }

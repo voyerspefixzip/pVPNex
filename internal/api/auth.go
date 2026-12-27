@@ -157,7 +157,7 @@ func (c *Client) Logout(ctx context.Context) error {
 	var result struct{ Code int }
 	err := c.doRequest(ctx, http.MethodDelete, "/auth/v4", nil, &result)
 	if err == nil && result.Code != 1000 {
-		err = fmt.Errorf("Proton did not confirm session revocation (code %d)", result.Code)
+		err = fmt.Errorf("session revocation was not confirmed by Proton (code %d)", result.Code)
 	}
 	c.SetSession("", "", "")
 	c.ClearPendingLogin()

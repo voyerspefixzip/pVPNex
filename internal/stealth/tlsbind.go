@@ -3,7 +3,6 @@ package stealth
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -59,9 +58,6 @@ func (b *TLSBind) frames() (*FrameReader, *FrameWriter, *TLSEndpoint, error) {
 		return nil, nil, nil, net.ErrClosed
 	}
 	_, err := b.getConnLocked()
-	if err != nil {
-		b.closed = true
-	}
 	return b.reader, b.writer, b.endpoint, err
 }
 
@@ -148,25 +144,27 @@ func (b *TLSBind) upgradeTLS() error {
 
 func (b *TLSBind) makeReceiveFunc() conn.ReceiveFunc {
 	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		reader, _, endpoint, err := b.frames()
-		if err != nil {
-			return 0, err
-		}
-		n, err := reader.ReadPacket(packets[0])
-		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				// Socket error — close so next getConn reconnects
+		for {
+			reader, _, endpoint, err := b.frames()
+			if err == net.ErrClosed {
+				return 0, err
+			}
+			if err == nil {
+				n, readErr := reader.ReadPacket(packets[0])
+				if readErr == nil {
+					sizes[0] = n
+					eps[0] = endpoint
+					return 1, nil
+				}
 				b.mu.Lock()
 				if b.reader == reader {
 					b.closeLocked()
 				}
 				b.mu.Unlock()
 			}
-			return 0, err
+			// Keep WireGuard's receiver alive across transport errors.
+			time.Sleep(500 * time.Millisecond)
 		}
-		sizes[0] = n
-		eps[0] = endpoint
-		return 1, nil
 	}
 }
 
@@ -211,6 +209,11 @@ func (b *TLSBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	for _, buf := range bufs {
 		if err := writer.WritePacket(buf); err != nil {
+			b.mu.Lock()
+			if b.writer == writer {
+				b.closeLocked()
+			}
+			b.mu.Unlock()
 			return err
 		}
 	}

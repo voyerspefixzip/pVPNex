@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
@@ -157,5 +158,68 @@ func TestStatusRefreshInvalidatesOldTimers(t *testing.T) {
 	}
 	if _, cmd = a.Update(retryDaemonMsg{a.watchID}); cmd == nil {
 		t.Fatal("current watcher stopped")
+	}
+}
+
+func TestMaskUnicodeUsername(t *testing.T) {
+	if got := obfuscateUsername("abcdefgh\u65e5\u672c"); got != "abc****h\u65e5\u672c" {
+		t.Fatal(got)
+	}
+}
+
+func TestStatusDoesNotReuseFailure(t *testing.T) {
+	m := NewStatusModel()
+	m.SetError(errors.New("obsolete"))
+	m.SetFromDaemonStatus(&ipc.StatusData{State: "Disconnected"})
+	if m.err != nil {
+		t.Fatal(m.err)
+	}
+	m.SetFromDaemonStatus(&ipc.StatusData{State: "Error", ConnectionError: "current", KillSwitchError: "check rules"})
+	if m.err.Error() != "current" || !strings.Contains(m.viewError(), "check rules") {
+		t.Fatal(m.err)
+	}
+	m.SetError(nil)
+	_ = m.viewError()
+}
+
+func TestSearchRestoresBothSnapshots(t *testing.T) {
+	m := NewServersModel(nil)
+	m.baseGrid = []gridEntry{{country: "DE"}, {country: "FR"}}
+	m.search.SetValue("fr")
+	m.applySearch()
+	if len(m.grid) != 1 || m.grid[0].country != "FR" {
+		t.Fatal(m.grid)
+	}
+	m.search.SetValue("")
+	m.applySearch()
+	if len(m.grid) != 2 || m.gridCursor != 0 {
+		t.Fatal(m.grid)
+	}
+	m.mode = modeServers
+	m.listCountry = "FR"
+	m.baseList = []api.LogicalServer{{Name: "FR#1"}, {Name: "FR#2"}}
+	for _, query := range []string{"2", "1", ""} {
+		m.search.SetValue(query)
+		m.applySearch()
+		if query == "" {
+			if len(m.filtered) != 2 {
+				t.Fatal("lost servers")
+			}
+		} else if len(m.filtered) != 1 || m.filtered[0].Name != "FR#"+query {
+			t.Fatal(m.filtered)
+		}
+	}
+}
+
+func TestLoginCleanupWarningTracksPoll(t *testing.T) {
+	m := NewLoginModel()
+	m.SetError(errors.New("independent action"))
+	m.syncFirewall(&ipc.StatusData{SessionNotice: "cleanup_failed"})
+	if !m.cleanupPending {
+		t.Fatal("missing cleanup warning")
+	}
+	m.syncFirewall(&ipc.StatusData{})
+	if m.cleanupPending || m.err == nil {
+		t.Fatal("lost independent error or retained stale warning")
 	}
 }

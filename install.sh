@@ -43,6 +43,13 @@ for legacy in /usr/local/bin/pvpnd /usr/bin/pvpnd \
         exit 1
     fi
 done
+deployment_warning() {
+    if (( $? != 0 )); then
+        echo 'Incomplete installation. Check services, /usr/local/bin/pvpnex*, /etc/pvpnex, /var/lib/pvpnex and group pvpnex. Reinstall a trusted build from a local console. Uninstall deletes saved data.' >&2
+    fi
+    rm -rf -- "$work"
+}
+trap deployment_warning EXIT
 created_group=no
 if ! getent group pvpnex >/dev/null; then
     groupadd --system pvpnex
@@ -52,6 +59,13 @@ install -d -m750 -o root -g pvpnex /etc/pvpnex
 install -d -m700 -o root -g root /var/lib/pvpnex
 if [ "$created_group" = yes ]; then
     getent group pvpnex | cut -d: -f3 > /var/lib/pvpnex/installer.gid
+fi
+if [[ ! -e /usr/local/bin/pvpnexd && ! -e /etc/systemd/system/pvpnexd.service ]]; then
+    if [ ! -e /etc/pvpnex/config.toml ] && [ ! -L /etc/pvpnex/config.toml ] &&
+       [ ! -e /var/lib/pvpnex/killswitch.state ]; then
+        install -m 0600 -o root -g root /dev/null /var/lib/pvpnex/killswitch.state
+        sync -f /var/lib/pvpnex
+    fi
 fi
 units=/etc/systemd/system
 install -d -m755 /usr/local/bin "$units/systemd-time-wait-sync.service.d"
@@ -69,10 +83,14 @@ for unit in pvpnexd.service pvpnex-preboot-killswitch.service; do deploy "$unit"
 deploy systemd-time-wait-sync-pvpnex-override.conf "$units/systemd-time-wait-sync.service.d/pvpnex-override.conf" 644
 systemctl daemon-reload
 systemctl enable pvpnex-preboot-killswitch.service pvpnexd.service
+if systemctl is-active --quiet pvpnexd.service; then
+    /usr/local/bin/pvpnexd --guard-upgrade
+fi
 systemctl restart pvpnexd.service
 for attempt in {1..30}; do
     if systemctl is-active --quiet pvpnexd && status=$(/usr/local/bin/pvpnexctl status 2>/dev/null); then
         case "$status" in
+            *"Kill switch error:"*) echo "Kill switch warning. Check pvpnexctl status before using the network." >&2; exit 1 ;;
             *'configured on'*'effective inactive'*) echo 'Kill switch not active' >&2; exit 1 ;;
             *"Kill switch: configured "*) echo 'Local installation ready. Verify policy with pvpnexctl status.'; exit 0 ;;
         esac

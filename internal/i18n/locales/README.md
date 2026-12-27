@@ -1,6 +1,6 @@
 # Translations for custom builds
 
-Beta1 ships with [English](en.toml), [German](de.toml) and [French](fr.toml).
+This version ships with [English](en.toml), [German](de.toml) and [French](fr.toml).
 Each file uses a two-letter language code. The TUI embeds these catalogs
 at build time. This guide is for custom builds under the
 [contribution policy](../../../CONTRIBUTING.md).

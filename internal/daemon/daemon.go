@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 	"pvpnex/internal/ipc"
@@ -40,6 +42,7 @@ type Daemon struct {
 	connectMu     sync.Mutex
 	attemptCancel context.CancelFunc // guarded by mu, installed before acknowledging connect
 	attemptServer *api.LogicalServer
+	attemptError  string
 	cfgMu         sync.RWMutex
 
 	// loginMu serializes login/2FA/logout transitions so concurrent IPC
@@ -68,6 +71,7 @@ type Daemon struct {
 
 	// killSwitchErr is the last failed kill-switch enforcement operation. It
 	// stays visible in status until a later reconcile or apply succeeds.
+	statusChecks  singleflight.Group
 	ksHealthMu    sync.Mutex
 	killSwitchErr string
 	prebootWarn   string
@@ -183,7 +187,7 @@ func (d *Daemon) Run(ctx context.Context, socketPath string) error {
 	// table alone and reconcileStartupKillSwitch replaces it atomically.
 	if !d.cfg.Connection.KillSwitch {
 		if err := vpn.DisableKillSwitch(); err != nil {
-			log.Printf("Kill switch: explicit disable during startup failed: %v", err)
+			d.recordKillSwitchResult(fmt.Errorf("explicit disable during startup: %w", err))
 			if cerr := vpn.ClearPrebootKillSwitch(); cerr != nil {
 				log.Printf("Kill switch: failed to clear boot preference marker: %v", cerr)
 			}
@@ -290,12 +294,10 @@ func (d *Daemon) Stop() {
 	conn := d.conn
 	d.mu.RUnlock()
 	if conn != nil {
-		conn.Disconnect()
-	} else if d.cfg.Connection.KillSwitch && !d.cfg.Connection.StrictKillSwitch {
-		// Normal non-strict stop removes leftover runtime rules from a
-		// failed connect; the boot preference marker is preserved.
-		if err := vpn.DisableKillSwitchRuntime(); err != nil {
-			log.Printf("Shutdown: failed to remove runtime kill switch: %v", err)
+		// A service restart (including a dependency upgrade) sends the
+		// same signal as a stop. Only an explicit disconnect may opt out.
+		if err := conn.DisconnectForSwitch(); err != nil {
+			log.Printf("Shutdown: tunnel cleanup failed: %v", err)
 		}
 	}
 	vpn.ForceCleanup()
@@ -482,8 +484,8 @@ func (d *Daemon) initSession() error {
 
 // Retry pacing for a session init that left us without a server list.
 const (
-	initRetryMin = 30 * time.Second
-	initRetryMax = 30 * time.Minute
+	initRetryFloor = 30 * time.Second
+	initRetryMax   = 30 * time.Minute
 )
 
 // noteInitResult records the outcome of an initSession attempt and sets
@@ -501,8 +503,8 @@ func (d *Daemon) noteInitResult(err error) {
 	}
 
 	wait := d.initBackoff * 2
-	if wait < initRetryMin {
-		wait = initRetryMin
+	if wait < initRetryFloor {
+		wait = initRetryFloor
 	}
 	if wait > initRetryMax {
 		wait = initRetryMax
@@ -597,13 +599,14 @@ const (
 )
 
 var ipcCommandRoles = map[string]ipcRole{
-	"status":     ipcRoleAdmin,
-	"connect":    ipcRoleAdmin,
-	"disconnect": ipcRoleAdmin,
-	"login":      ipcRoleAdmin,
-	"servers":    ipcRoleAdmin,
-	"settings":   ipcRoleAdmin,
-	"logout":     ipcRoleAdmin,
+	"status":          ipcRoleAdmin,
+	"connect":         ipcRoleAdmin,
+	"disconnect":      ipcRoleAdmin,
+	"login":           ipcRoleAdmin,
+	"servers":         ipcRoleAdmin,
+	"settings":        ipcRoleAdmin,
+	"reload-settings": ipcRoleAdmin,
+	"logout":          ipcRoleAdmin,
 }
 
 // ipcPeerRole maps kernel-provided peer credentials to an explicit role.
@@ -614,9 +617,6 @@ func ipcPeerRole(cred ipc.PeerCredentials) ipcRole {
 	grp, err := user.LookupGroup(config.SocketGroup)
 	if err != nil {
 		return ipcRoleNone
-	}
-	if strconv.FormatUint(uint64(cred.GID), 10) == grp.Gid {
-		return ipcRoleAdmin
 	}
 	u, err := user.LookupId(strconv.FormatUint(uint64(cred.UID), 10))
 	if err != nil {
@@ -665,6 +665,10 @@ func (d *Daemon) handleClient(c *ipc.Conn) {
 	d.clients[c] = events
 	go func() {
 		for event := range events {
+			if !ipcPeerAuthorized(cred) {
+				c.Close()
+				return
+			}
 			if err := c.SendEvent(event); err != nil {
 				c.Close()
 				return
@@ -748,15 +752,23 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	d.mu.RLock()
 	conn := d.conn
 	pending := d.attemptServer
+	attemptError := d.attemptError
 	d.mu.RUnlock()
 
 	data := ipc.StatusData{State: vpn.StateDisconnected.String(), APIAddresses: d.client.PinnedAPIIPs()}
 	cfg := d.configSnapshot()
 	data.KillSwitchConfigured = cfg.Connection.KillSwitch
 	data.KillSwitchStrict = cfg.Connection.StrictKillSwitch
-	if data.KillSwitchConfigured || vpn.PrebootStateExists() || vpn.VerifyKillSwitch() == nil {
+	checkTable := data.KillSwitchConfigured || vpn.PrebootStateExists()
+	if !checkTable {
+		_, err, _ := d.statusChecks.Do("table", func() (any, error) { return nil, vpn.VerifyKillSwitch() })
+		checkTable = err == nil
+	}
+	if checkTable {
 		var expected vpn.FirewallPolicy
-		if conn != nil {
+		if conn != nil && conn.State() == vpn.StateError {
+			expected = d.startupFirewallPolicy()
+		} else if conn != nil {
 			expected = conn.FirewallPolicy()
 		}
 		if expected.Protocol == "" && expected.APIPort == 0 {
@@ -766,9 +778,15 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 				expected = d.startupFirewallPolicy()
 			}
 		}
-		if err := vpn.VerifyKillSwitchPolicy(expected); err != nil {
-			if !d.runtimeOff.Load() || data.KillSwitchStrict || conn != nil || pending != nil || !vpn.KillSwitchTableAbsent() {
-				data.KillSwitchError = err.Error()
+		key, _ := json.Marshal(expected)
+		_, err, _ := d.statusChecks.Do(string(key), func() (any, error) { return nil, vpn.VerifyKillSwitchPolicy(expected) })
+		if err != nil {
+			data.KillSwitchError = err.Error()
+			if d.runtimeOff.Load() && !data.KillSwitchStrict && conn == nil && pending == nil {
+				absent, _, _ := d.statusChecks.Do("absent", func() (any, error) { return vpn.KillSwitchTableAbsent(), nil })
+				if absent == true {
+					data.KillSwitchError = ""
+				}
 			}
 		} else {
 			data.KillSwitchActive = true
@@ -805,10 +823,21 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	d.mu.RUnlock()
 	if state != "" {
 		data.SessionNotice = notice
+		if notice == "cleanup_failed" && conn != nil {
+			info := conn.Info()
+			data.ConnectionError = "network cleanup pending (" + info.State.String() + ")"
+			if info.LastError != nil {
+				data.ConnectionError += ": " + info.LastError.Error()
+			}
+		}
 		data.State = state
 		return &ipc.Response{OK: true, Data: ipc.MarshalData(data)}
 	}
 
+	if attemptError != "" && pending == nil && conn == nil {
+		data.State = vpn.StateError.String()
+		data.ConnectionError = attemptError
+	}
 	if pending != nil && conn == nil {
 		data.State = "Connecting"
 		data.Server = pending.Name
@@ -817,11 +846,15 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	if conn != nil {
 		info := conn.Info()
 		data.State = info.State.String()
+		if info.State == vpn.StateError && info.LastError != nil {
+			data.ConnectionError = info.LastError.Error()
+		}
 		data.Server = info.ServerName
 		data.ServerIP = info.ServerIP
 		data.Country = info.ServerCountry
 		data.EntryCountry = info.EntryCountry
 		if info.State == vpn.StateConnected {
+			data.RouteWarning = info.RouteWarning
 			data.Duration = int64(time.Since(info.ConnectedAt).Seconds())
 			if stats, err := conn.Stats(); err == nil {
 				data.RxBytes = stats.RxBytes
@@ -907,11 +940,16 @@ func (d *Daemon) startConnect(server *api.LogicalServer, protocol string) error 
 
 // The caller hands ownership of connectMu to the attempt goroutine.
 func (d *Daemon) launchConnectLocked(server *api.LogicalServer, protocol string) {
+	d.launchAttemptLocked(server, protocol, false)
+}
+
+func (d *Daemon) launchAttemptLocked(server *api.LogicalServer, protocol string, featureSwitch bool) {
 	resume := d.runtimeOff.Swap(false)
 	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
 	d.mu.Lock()
 	d.attemptCancel = cancel
 	d.attemptServer = server
+	d.attemptError = ""
 	d.mu.Unlock()
 	go func() {
 		defer d.reconcileKillSwitch()
@@ -928,7 +966,14 @@ func (d *Daemon) launchConnectLocked(server *api.LogicalServer, protocol string)
 		d.mu.Lock()
 		d.attemptCancel = nil
 		d.attemptServer = nil
+		idle := d.conn == nil
+		if idle && err != nil && ctx.Err() != context.Canceled {
+			d.attemptError = err.Error()
+		}
 		d.mu.Unlock()
+		if err != nil && featureSwitch && idle && d.ctx.Err() == nil && !d.configSnapshot().Connection.StrictKillSwitch && d.configSnapshot().Connection.KillSwitch {
+			d.recordKillSwitchResult(d.finishIdleDisconnect())
+		}
 		if err != nil {
 			state := ipc.StateChangedData{State: "error", Error: err.Error()}
 			if ctx.Err() == context.Canceled {
@@ -1053,6 +1098,13 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 	})
 
 	if err := conn.Connect(ctx, server, kp, cert, certFeatures, d.cfg.Connection.KillSwitch, protocol, d.cfg.DNS.CustomDNS); err != nil {
+		// Preserve the owner when reversal failed. A later disconnect can
+		// retry network restoration before the idle policy is selected.
+		if conn.State() == vpn.StateError {
+			d.mu.Lock()
+			d.conn = conn
+			d.mu.Unlock()
+		}
 		return err
 	}
 
@@ -1088,6 +1140,7 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 	defer d.connectMu.Unlock()
 	d.mu.Lock()
 	conn := d.conn
+	d.attemptError = ""
 	d.mu.Unlock()
 
 	if conn == nil {
@@ -1123,6 +1176,12 @@ func (d *Daemon) cmdLogin(params json.RawMessage, peer *ipc.Conn) *ipc.Response 
 	d.initSessionMu.Lock()
 	defer d.initSessionMu.Unlock()
 
+	d.mu.RLock()
+	cleanupPending := d.sessionNotice == "cleanup_failed" && d.conn != nil
+	d.mu.RUnlock()
+	if cleanupPending {
+		return &ipc.Response{Error: "network cleanup pending, retry disconnect first"}
+	}
 	if d.client.IsAuthenticated() {
 		return &ipc.Response{Error: "session already exists, check status before signing in"}
 	}
@@ -1239,6 +1298,10 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 		}
 	}
 
+	if conn == nil && d.configSnapshot().Connection.KillSwitch && !d.configSnapshot().Connection.StrictKillSwitch {
+		cleanupErr = d.finishIdleDisconnect()
+		d.recordKillSwitchResult(cleanupErr)
+	}
 	// Attempt remote revocation while the access token is still available.
 	var remoteErr error
 	if d.client != nil && d.client.IsAuthenticated() {
@@ -1254,7 +1317,11 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	}
 	d.mu.Lock()
 	d.vpnInfo = nil
+	d.attemptError = ""
 	d.sessionNotice = ""
+	if cleanupErr != nil {
+		d.sessionNotice = "cleanup_failed"
+	}
 	d.serverList = nil
 	d.mu.Unlock()
 
@@ -1264,6 +1331,11 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	}
 
 	state := ipc.StateChangedData{State: "Disconnected"}
+	if localErr != nil {
+		d.mu.Lock()
+		d.sessionNotice = "cleanup_failed"
+		d.mu.Unlock()
+	}
 	if cleanupErr != nil {
 		state.State = "Error"
 		state.Error = cleanupErr.Error()
@@ -1300,7 +1372,7 @@ func settingsSavedFailure(syncErr error, format string, args ...any) *ipc.Respon
 	return resp
 }
 
-func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
+func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
 	d.connectMu.Lock()
 	handedOff := false
 	defer func() {
@@ -1308,7 +1380,8 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 			d.connectMu.Unlock()
 		}
 	}()
-	previous := d.configSnapshot().Features
+	beforeSave := d.configSnapshot()
+	previous := beforeSave.Features
 	d.mu.RLock()
 	liveConn := d.conn
 	d.mu.RUnlock()
@@ -1362,6 +1435,14 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 	d.cfgMu.Lock()
 	d.cfg = next
 	d.cfgMu.Unlock()
+	defer func() {
+		if result != nil && result.Saved {
+			result.Data = ipc.MarshalData(next)
+		}
+	}()
+	if liveConn != nil {
+		liveConn.EnableReconnect(next.Connection.Reconnect)
+	}
 	newKS := d.cfg.Connection.KillSwitch
 	newStrict := d.cfg.Connection.StrictKillSwitch
 	allowedLAN := d.cfg.Firewall.LANPrefixes()
@@ -1378,7 +1459,14 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 		d.mu.Lock()
 		d.conn = nil
 		d.mu.Unlock()
-		if err := d.applyStandaloneKillSwitch(newKS); err != nil {
+		idle := patch.DisconnectAfterSave || !d.verified()
+		var setupErr error
+		if idle && newKS && !newStrict {
+			setupErr = d.finishIdleDisconnect()
+		} else {
+			setupErr = d.applyStandaloneKillSwitch(newKS)
+		}
+		if err := setupErr; err != nil {
 			d.recordKillSwitchResult(err)
 			return settingsSavedFailure(saveSyncErr, "settings saved, firewall failed: %v", err)
 		}
@@ -1389,7 +1477,7 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 			}
 			return &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
 		}
-		if !d.verified() {
+		if idle {
 			if saveSyncErr != nil {
 				return settingsSavedError("settings saved, %v; sign in to reconnect", saveSyncErr)
 			}
@@ -1399,11 +1487,21 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 		// reconnect for the persisted feature change, then report it.
 		data := ipc.MarshalData(next)
 		handedOff = true
-		d.launchConnectLocked(target, next.Connection.Protocol)
+		d.launchAttemptLocked(target, next.Connection.Protocol, true)
 		if saveSyncErr != nil {
 			return settingsSavedError("settings saved, %v", saveSyncErr)
 		}
 		return &ipc.Response{OK: true, Data: data}
+	}
+	if patch.Scope == "preferences" && previous == next.Features &&
+		beforeSave.Connection.KillSwitch == newKS && beforeSave.Connection.StrictKillSwitch == newStrict &&
+		beforeSave.Connection.Protocol == next.Connection.Protocol &&
+		beforeSave.Firewall.AllowDHCPv6 == allowDHCPv6 && slices.Equal(beforeSave.Firewall.LANPrefixes(), allowedLAN) &&
+		d.killSwitchFailure() == "" && vpn.PersistenceError() == nil {
+		if saveSyncErr != nil {
+			return settingsSavedError("settings saved, %v", saveSyncErr)
+		}
+		return &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
 	}
 	var applyErr error
 	if liveConn == nil && newKS && !newStrict && d.runtimeOff.Load() {
@@ -1415,6 +1513,9 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 		// Standalone/disconnected reconciliation is idempotent and always
 		// attempts the requested state, so re-sending the same setting after
 		// a failed nft apply retries it.
+		if liveConn != nil && liveConn.State() == vpn.StateError {
+			liveConn.SetIdleProtection(newKS, newStrict)
+		}
 		applyErr = d.applyStandaloneKillSwitch(newKS)
 	}
 	d.recordKillSwitchResult(applyErr)
@@ -1481,6 +1582,9 @@ func (d *Daemon) onNetworkChange() {
 		// Only reconcile an existing standalone table. Explicit non-strict
 		// disconnects must not turn the firewall back on.
 		if !d.runtimeOff.Load() && d.cfg.Connection.KillSwitch && len(d.cfg.Firewall.AllowedLAN) > 0 && vpn.VerifyKillSwitch() == nil {
+			if d.killSwitchFailure() == "" && vpn.PersistenceError() == nil && vpn.VerifyKillSwitchPolicy(d.startupFirewallPolicy()) == nil {
+				return
+			}
 			err := d.applyStandaloneKillSwitch(true)
 			d.recordKillSwitchResult(err)
 			if err != nil {
@@ -1639,6 +1743,9 @@ func mergeSettings(dst *config.Config, patch ipc.SettingsUpdate) error {
 			return fmt.Errorf("invalid NetShield level")
 		}
 		before := patch.Before
+		if before == nil || before.Firewall.AllowDHCPv6 != v.Firewall.AllowDHCPv6 {
+			dst.Firewall.AllowDHCPv6 = v.Firewall.AllowDHCPv6
+		}
 		if before != nil && before.Firewall.LANMode() != v.Firewall.LANMode() {
 			dst.Firewall.SetLANMode(v.Firewall.LANMode())
 		}
@@ -1667,7 +1774,7 @@ func mergeSettings(dst *config.Config, patch ipc.SettingsUpdate) error {
 			dst.Features.PortForwarding = v.Features.PortForwarding
 		}
 		if dst.Features.PortForwarding && dst.Features.ModerateNAT {
-			return fmt.Errorf("Port Forwarding conflicts with Moderate NAT")
+			return fmt.Errorf("port forwarding conflicts with Moderate NAT")
 		}
 		if before == nil || before.Features.VPNAccelerator != v.Features.VPNAccelerator {
 			dst.Features.VPNAccelerator = v.Features.VPNAccelerator

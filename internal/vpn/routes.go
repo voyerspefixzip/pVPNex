@@ -605,3 +605,26 @@ func checkRouteOwnership() error {
 	}
 	return nil
 }
+
+// AuditRoutePolicy also reports higher priority policy rules without removing
+// them: split routing can be intentional and belongs to the administrator.
+func AuditRoutePolicy() error {
+	if err := VerifyRoutePolicy(); err != nil {
+		return err
+	}
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		if family == unix.AF_INET6 && !hostIPv6Enabled() {
+			continue
+		}
+		rules, err := netlink.RuleList(family)
+		if err != nil {
+			return err
+		}
+		for _, r := range rules {
+			if r.Priority >= 0 && r.Priority < routeBasePriority && r.Table != unix.RT_TABLE_LOCAL {
+				return fmt.Errorf("routing rule at priority %d precedes VPN policy", r.Priority)
+			}
+		}
+	}
+	return nil
+}

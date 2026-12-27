@@ -7,8 +7,9 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"pvpnex/internal/api"
+
+	"golang.org/x/sys/unix"
 )
 
 // ResolveAPIHosts refreshes the API address only over the authenticated

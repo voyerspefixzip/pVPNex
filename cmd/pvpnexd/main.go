@@ -63,7 +63,16 @@ func main() {
 			}
 			fmt.Println("Proton API accepted", api.AppVersion())
 			return
-		case "--recover-network":
+		case "--guard-upgrade":
+			if os.Geteuid() != 0 || len(os.Args) != 2 {
+				os.Exit(2)
+			}
+			if err := vpn.GuardUpgrade(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "--recover-network", "--recover-for-removal":
 			if os.Geteuid() != 0 || len(os.Args) != 2 {
 				fmt.Fprintln(os.Stderr, "Run as root after stopping pvpnexd")
 				os.Exit(1)
@@ -74,7 +83,11 @@ func main() {
 				os.Exit(1)
 			}
 			defer lock.Close()
-			if err := vpn.RecoverNetwork(); err != nil {
+			recoverNetwork := vpn.RecoverNetwork
+			if os.Args[1] == "--recover-for-removal" {
+				recoverNetwork = vpn.RecoverForRemoval
+			}
+			if err := recoverNetwork(); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -124,6 +137,7 @@ func printHelp() {
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  --recover-network   Restore network and remove pVPNex protection with daemon stopped")
+	fmt.Println("  --recover-for-removal   Retain filtering if network restoration fails during removal")
 	fmt.Println("  --check-api     Check Proton API compatibility without a session")
 	fmt.Println("  -v, --version   Print version and exit")
 	fmt.Println("  -h, --help      Show this help message")

@@ -16,9 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"pvpnex/internal/api"
+
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
-	"pvpnex/internal/api"
 )
 
 const (
@@ -42,9 +43,18 @@ insert rule inet %[1]s output meta skuid 0 meta mark %[3]d ip daddr @pvpnex_doh 
 // account session or uses the machine's resolver, proxy or cookie jar.
 func BootstrapAPI(parent context.Context, protected bool) ([]net.IP, error) {
 	if protected {
-		if out, err := runNFTTransaction(dohGrantScript()); err != nil {
+		firewallWriter.Lock()
+		out, err := runNFTTransaction(dohGrantScript())
+		firewallWriter.bootstrap = err == nil
+		firewallWriter.Unlock()
+		if err != nil {
 			return nil, fmt.Errorf("temporary DoH policy: %w: %s", err, out)
 		}
+		defer func() {
+			firewallWriter.Lock()
+			firewallWriter.bootstrap = false
+			firewallWriter.Unlock()
+		}()
 	}
 	dialer := net.Dialer{}
 	if protected {

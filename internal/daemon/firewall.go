@@ -46,13 +46,16 @@ func (d *Daemon) startupFirewallPolicy() vpn.FirewallPolicy {
 	if d.client != nil {
 		p.APIPort = vpn.APIPortFromBaseURL(d.client.BaseURL())
 	}
-	return p
+	return p.CurrentLAN()
 }
 
 // reconcileStartupKillSwitch checks the actual nftables table against the
 // persistent preference and repairs any difference with an atomic apply.
 func (d *Daemon) reconcileStartupKillSwitch() error {
 	if !d.cfg.Connection.KillSwitch {
+		if err := vpn.FinishUpgrade(); err != nil {
+			return err
+		}
 		d.refreshBootstrap(false)
 		return nil
 	}
@@ -64,6 +67,9 @@ func (d *Daemon) reconcileStartupKillSwitch() error {
 	policy := d.startupFirewallPolicy()
 	if err := vpn.ApplyStartupKillSwitch(policy); err != nil {
 		return fmt.Errorf("kill switch startup reconciliation failed: %w", err)
+	}
+	if err := vpn.FinishUpgrade(); err != nil {
+		return err
 	}
 	// Protect the entire lookup window, including a crash on first run.
 	// Reapply even on errors to remove the transient DoH set immediately.
@@ -79,7 +85,7 @@ func (d *Daemon) refreshBootstrap(protected bool) {
 	d.client.SetPinnedAPIIPs(nil)
 	ips, err := vpn.BootstrapAPI(d.ctx, protected)
 	if err != nil {
-		log.Printf("Proton API DoH bootstrap unavailable, API disabled until daemon restart: %v", err)
+		log.Printf("Proton API DoH bootstrap unavailable, API disabled pending retry: %v", err)
 		return
 	}
 	addrs := make([]string, 0, len(ips))
@@ -98,6 +104,25 @@ func (d *Daemon) applyStandaloneKillSwitch(enabled bool) error {
 		return errors.Join(vpn.DisableKillSwitch(), vpn.RestoreIdleSysctls())
 	}
 	return vpn.ApplyStartupKillSwitch(d.startupFirewallPolicy())
+}
+
+// finishIdleDisconnect keeps the early boot preference on an intentional disconnect.
+func (d *Daemon) finishIdleDisconnect() error {
+	cfg := d.configSnapshot()
+	if !cfg.Connection.KillSwitch || cfg.Connection.StrictKillSwitch {
+		return nil
+	}
+	d.runtimeOff.Store(true)
+	return d.ensureIdleProtection()
+}
+func (d *Daemon) ensureIdleProtection() error {
+	if err := vpn.EnsureBootOnly(d.startupFirewallPolicy()); err != nil {
+		return err
+	}
+	if vpn.KillSwitchTableAbsent() {
+		return nil
+	}
+	return vpn.DisableKillSwitchRuntime()
 }
 
 func (d *Daemon) killSwitchFailure() string {
@@ -254,7 +279,7 @@ func (d *Daemon) reconcileKillSwitch() {
 	}
 
 	if conn == nil && d.runtimeOff.Load() && !cfg.Connection.StrictKillSwitch {
-		d.recordKillSwitchResult(vpn.EnsureBootOnly(d.startupFirewallPolicy()))
+		d.recordKillSwitchResult(d.ensureIdleProtection())
 		return
 	}
 	bootFailed := vpn.EnsureAppliedBoot() != nil
@@ -262,7 +287,7 @@ func (d *Daemon) reconcileKillSwitch() {
 	if bootFailed {
 		reason = "preboot repair failed"
 	}
-	if conn == nil {
+	if conn == nil || conn.State() == vpn.StateError {
 		policyErr := vpn.VerifyKillSwitchPolicy(d.startupFirewallPolicy())
 		if !failed && !bootFailed && policyErr == nil {
 			return
@@ -290,26 +315,42 @@ func (d *Daemon) reconcileKillSwitch() {
 		})
 	case vpn.StateConnecting, vpn.StateReconnecting, vpn.StateDisconnecting, vpn.StateDisconnected:
 		d.guardTransition()
-	case vpn.StateError:
-		if !cfg.Connection.StrictKillSwitch {
-			d.guardTransition()
-			return
-		}
-		policyErr := vpn.VerifyKillSwitchPolicy(conn.FirewallPolicy())
-		if !failed && !bootFailed && policyErr == nil {
-			return
-		}
-		if !bootFailed && !failed {
-			reason = "error-state policy mismatch"
-		}
-		repair(reason, func() error {
-			err := conn.RepairKillSwitch()
-			if err == nil {
-				if verr := vpn.VerifyKillSwitchPolicy(conn.FirewallPolicy()); verr != nil {
-					err = verr
-				}
-			}
-			return err
-		})
 	}
+}
+
+// retryBootstrap returns true only for an attempted, unsuccessful retry.
+func (d *Daemon) retryBootstrap() bool {
+	if !d.connectMu.TryLock() {
+		return false
+	}
+	defer d.connectMu.Unlock()
+	d.mu.RLock()
+	idle := d.conn == nil && d.attemptServer == nil
+	d.mu.RUnlock()
+	if !idle || d.ctx.Err() != nil || len(d.client.PinnedAPIIPs()) != 0 {
+		return false
+	}
+	protected := d.configSnapshot().Connection.KillSwitch && !d.runtimeOff.Load()
+	if protected {
+		if err := vpn.ApplyStartupKillSwitch(d.startupFirewallPolicy()); err != nil {
+			d.recordKillSwitchResult(err)
+			return true
+		}
+	}
+	d.refreshBootstrap(protected)
+	if protected {
+		d.recordKillSwitchResult(vpn.ApplyStartupKillSwitch(d.startupFirewallPolicy()))
+	}
+	if len(d.client.PinnedAPIIPs()) == 0 {
+		return true
+	}
+	// Missing pins can grow the session retry delay while offline. Allow
+	// the next verification now, still honoring API rate limiting.
+	if d.initSessionMu.TryLock() {
+		if d.client.RateLimitedFor() == 0 {
+			d.noteInitResult(nil)
+		}
+		d.initSessionMu.Unlock()
+	}
+	return false
 }

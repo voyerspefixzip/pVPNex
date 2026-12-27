@@ -275,6 +275,32 @@ func buildDeleteScript() string {
 	return fmt.Sprintf("add table inet %s\ndelete table inet %s\n", tableName, tableName)
 }
 
+const deleteUpgradeGuard = `add table inet pvpnex_upgrade
+delete table inet pvpnex_upgrade
+`
+
+// GuardUpgrade runs in the host network namespace before stopping an older
+// daemon. Its non-strict teardown can delete the entire normal table.
+func GuardUpgrade() error {
+	const script = deleteUpgradeGuard + `add table inet pvpnex_upgrade
+add chain inet pvpnex_upgrade output { type filter hook output priority -10; policy drop; }
+add chain inet pvpnex_upgrade forward { type filter hook forward priority -10; policy drop; }
+add rule inet pvpnex_upgrade output oifname lo accept
+`
+	if out, err := runNFTTransaction(script); err != nil {
+		return fmt.Errorf("install upgrade protection: %w: %s", err, out)
+	}
+	return nil
+}
+
+// FinishUpgrade runs only in the replacement daemon, before bootstrap.
+func FinishUpgrade() error {
+	if out, err := runNFTTransaction(deleteUpgradeGuard); err != nil {
+		return fmt.Errorf("release upgrade protection: %w: %s", err, out)
+	}
+	return nil
+}
+
 // buildRefreshScript atomically replaces the reconnect set contents. Flushing
 // and re-adding in the same transaction prevents both stale addresses being
 // kept forever and a temporary empty set breaking reconnect API access.
@@ -788,16 +814,6 @@ func buildRules(serverIP net.IP) string {
 	})
 }
 
-func buildRulesFor(serverIP net.IP, apiIPs []net.IP) string {
-	return buildRulesForPolicy(FirewallPolicy{
-		ServerIP:    serverIP,
-		APIIPs:      apiIPs,
-		Protocol:    "wireguard",
-		StealthPort: stealthDefaultPort,
-		APIPort:     apiDefaultPort,
-	})
-}
-
 func buildRulesForPolicy(p FirewallPolicy) string {
 	p = p.normalized()
 	setElements := ""
@@ -913,3 +929,6 @@ func KillSwitchTableAbsent() bool {
 	}
 	return true
 }
+
+// CurrentLAN resolves configured prefixes against the current network.
+func (p FirewallPolicy) CurrentLAN() FirewallPolicy { return resolveFirewallLANGrants(p) }

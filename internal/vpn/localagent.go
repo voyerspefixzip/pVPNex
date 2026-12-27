@@ -7,8 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ProtonVPN/go-vpn-lib/localAgent"
 	"pvpnex/internal/api"
+
+	"github.com/ProtonVPN/go-vpn-lib/localAgent"
 )
 
 const (
@@ -83,7 +84,7 @@ cQDquPP1RszuksYu6pGZPtwra23Wuo8alsxVg4aJhhIKP/iocJdWKnodMMAIF23N
 -----END CERTIFICATE-----`
 )
 
-var errFeaturePolicy = errors.New("Proton rejected VPN features or server access. Check the plan and selected server")
+var errFeaturePolicy = errors.New("VPN features or server access rejected by Proton. Check the plan and selected server")
 
 // LocalAgent wraps the go-vpn-lib localAgent.AgentConnection.
 type LocalAgent struct {

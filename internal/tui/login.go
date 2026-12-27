@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"pvpnex/internal/api"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 type loginStep int
@@ -24,6 +25,7 @@ const (
 
 type LoginModel struct {
 	ksConfirm, ksBusy, ksTarget bool
+	cleanupPending              bool
 	waiting                     string
 	ksLabel, ksWarning          string
 	width, height               int
@@ -101,8 +103,9 @@ func (m *LoginModel) SetError(err error) {
 
 // Keep status polling independent of credentials and action errors.
 func (m *LoginModel) syncFirewall(s *ipc.StatusData) {
+	m.cleanupPending = s.SessionNotice == "cleanup_failed"
 	m.ksWarning = s.KillSwitchError
-	m.ksTarget = !(s.KillSwitchConfigured || s.KillSwitchActive || m.ksWarning != "")
+	m.ksTarget = !s.KillSwitchConfigured && !s.KillSwitchActive && m.ksWarning == ""
 	m.ksLabel = i18n.T("login.ks_enable")
 	if !m.ksTarget {
 		m.ksLabel = i18n.T("login.ks_disable")
@@ -453,6 +456,9 @@ func (m LoginModel) View() string {
 		statusLine = StyleWarning.Render(m.status)
 	}
 
+	if m.cleanupPending {
+		statusLine += "\n" + StyleError.Render(i18n.T("login.cleanup_failed"))
+	}
 	if m.ksWarning != "" {
 		statusLine += "\n" + StyleWarning.Render(m.ksWarning)
 	}
