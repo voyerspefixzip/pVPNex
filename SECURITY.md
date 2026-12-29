@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes target the current pVPNex version, **1.0.0-beta2**.
+Security fixes target the current pVPNex version, **1.0.0**.
 This is an independent Linux client. Its maintainers handle reports about
 this edition. The upstream pVPN project and Proton maintain their own
 software separately.

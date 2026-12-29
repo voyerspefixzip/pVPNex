@@ -1,6 +1,6 @@
 # pVPNex architecture
 
-This document describes **1.0.0-beta2**. Three Linux programs share the
+This document describes **1.0.0**. Three Linux programs share the
 [Go module](../go.mod). The terminal UI (`pvpnex`) and CLI (`pvpnexctl`)
 send requests to a single system service (`pvpnexd`).
 See [build and recovery](BUILD.md) and [security policy](../SECURITY.md).

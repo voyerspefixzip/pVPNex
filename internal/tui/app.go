@@ -608,7 +608,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a, cmd := a.showSession(&ipc.StatusData{State: "not_authenticated"})
-		a.login.ksLabel = i18n.T("login.ks_toggle")
+		a.login.ksLabel = StyleHelp.Render(i18n.T("login.ks_toggle"))
 		if msg.Err != nil {
 			a.login.SetError(fmt.Errorf("logout incomplete: %w", msg.Err))
 		}

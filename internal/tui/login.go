@@ -106,9 +106,13 @@ func (m *LoginModel) syncFirewall(s *ipc.StatusData) {
 	m.cleanupPending = s.SessionNotice == "cleanup_failed"
 	m.ksWarning = s.KillSwitchError
 	m.ksTarget = !s.KillSwitchConfigured && !s.KillSwitchActive && m.ksWarning == ""
-	m.ksLabel = i18n.T("login.ks_enable")
-	if !m.ksTarget {
-		m.ksLabel = i18n.T("login.ks_disable")
+	switch {
+	case m.ksWarning != "" || s.KillSwitchConfigured != s.KillSwitchActive:
+		m.ksLabel = StyleWarning.Render(i18n.T("login.ks_check"))
+	case s.KillSwitchActive:
+		m.ksLabel = StyleSuccess.Render(i18n.T("login.ks_disable"))
+	default:
+		m.ksLabel = StyleError.Render(i18n.T("login.ks_enable"))
 	}
 }
 
@@ -423,7 +427,7 @@ func (m LoginModel) View() string {
 		}
 		text += "\n" + m.ksLabel
 		if m.ksWarning != "" {
-			text += "\n" + m.ksWarning
+			text += "\n" + StyleWarning.Render(m.ksWarning)
 		}
 		if m.err != nil {
 			text += "\n" + m.err.Error()
@@ -465,7 +469,7 @@ func (m LoginModel) View() string {
 	help := StyleHelp.Render(i18n.T("login.help"))
 
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		title, subtitle, "", fields, "", statusLine, "", help, StyleHelp.Render(m.ksLabel),
+		title, subtitle, "", fields, "", statusLine, "", help, m.ksLabel,
 	)
 
 	box := StyleBox.Width(56).Render(content)

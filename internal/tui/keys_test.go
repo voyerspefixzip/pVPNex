@@ -8,6 +8,7 @@ package tui
 import (
 	"testing"
 
+	"pvpnex/internal/api"
 	"pvpnex/internal/config"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -15,6 +16,69 @@ import (
 
 func runeKey(r rune) tea.KeyMsg {
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+}
+
+func TestServerListArrowNavigation(t *testing.T) {
+	m := NewServersModel(nil)
+	m.mode = modeServers
+	m.SetSize(80, 10)
+	m.baseList = make([]api.LogicalServer, 60)
+	m.filtered = m.baseList[:34]
+	m.filtered[15].Name = "DE#16"
+	for _, step := range []struct {
+		key  tea.KeyType
+		want int
+	}{
+		{tea.KeyDown, 1}, {tea.KeyRight, 16}, {tea.KeyRight, 31},
+		{tea.KeyRight, 33}, {tea.KeyRight, 33}, {tea.KeyLeft, 18},
+		{tea.KeyUp, 17}, {tea.KeyLeft, 2}, {tea.KeyLeft, 0},
+		{tea.KeyLeft, 0}, {tea.KeyRight, 15},
+	} {
+		m, _ = m.Update(tea.KeyMsg{Type: step.key}, nil)
+		if m.serverIdx != step.want || m.serverIdx < m.listScrollY || m.serverIdx >= m.listScrollY+m.visibleListRows() {
+			t.Fatalf("after %v: selected %d, want %d, scroll %d", step.key, m.serverIdx, step.want, m.listScrollY)
+		}
+	}
+	_, connect := m.Update(tea.KeyMsg{Type: tea.KeyEnter}, nil)
+	if connect == nil || connect().(ConnectRequestMsg).Server.Name != "DE#16" {
+		t.Fatal("Enter did not select the highlighted server after a jump")
+	}
+}
+
+func TestServerListArrowsOnEmptyResults(t *testing.T) {
+	m := ServersModel{mode: modeServers}
+	for _, key := range []tea.KeyType{tea.KeyRight, tea.KeyLeft} {
+		m, _ = m.Update(tea.KeyMsg{Type: key}, nil)
+		if m.serverIdx != 0 || m.listScrollY != 0 {
+			t.Fatalf("empty list moved to index %d, scroll %d", m.serverIdx, m.listScrollY)
+		}
+	}
+}
+
+func TestServerArrowsRespectGridAndSearch(t *testing.T) {
+	m := NewServersModel(nil)
+	m.grid = []gridEntry{{country: "DE"}, {country: "FR"}, {country: "US"}}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight}, nil)
+	if m.gridCursor != 1 {
+		t.Fatal("right arrow should move one country in the grid")
+	}
+
+	m.mode = modeServers
+	m.listCountry = "DE"
+	m.baseList = make([]api.LogicalServer, 20)
+	for i := range m.baseList {
+		m.baseList[i].City = "Dresden"
+	}
+	m, _ = m.Update(runeKey('/'), nil)
+	m, _ = m.Update(runeKey('D'), nil)
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft}, nil)
+	if m.search.Position() != 0 {
+		t.Fatal("left arrow should move the search cursor")
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight}, nil)
+	if m.search.Position() != 1 || m.serverIdx != 0 {
+		t.Fatal("right arrow should only move the search cursor")
+	}
 }
 
 // settingsAppEditingDNS builds an authenticated app sitting on the

@@ -9,7 +9,45 @@ import (
 	"pvpnex/internal/config"
 	"pvpnex/internal/i18n"
 	"pvpnex/internal/ipc"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 )
+
+func TestLoginKillSwitchColors(t *testing.T) {
+	previous := lipgloss.ColorProfile()
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+	m := NewLoginModel()
+	m.SetSize(100, 32)
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.Ascii} {
+		lipgloss.SetColorProfile(profile)
+		for _, tc := range []struct {
+			configured, active bool
+			warning, key       string
+			style              lipgloss.Style
+		}{
+			{true, true, "", "login.ks_disable", StyleSuccess},
+			{true, false, "", "login.ks_check", StyleWarning},
+			{false, true, "", "login.ks_check", StyleWarning},
+			{true, true, "drift", "login.ks_check", StyleWarning},
+			{false, false, "unknown", "login.ks_check", StyleWarning},
+			{false, false, "", "login.ks_enable", StyleError},
+		} {
+			m.syncFirewall(&ipc.StatusData{
+				KillSwitchConfigured: tc.configured,
+				KillSwitchActive:     tc.active,
+				KillSwitchError:      tc.warning,
+			})
+			want := tc.style.Render(i18n.T(tc.key))
+			for _, screen := range []string{"", "session_pending", "session_offline"} {
+				m.waiting = screen
+				if !strings.Contains(m.View(), want) || m.ksTarget != (tc.key == "login.ks_enable") {
+					t.Fatalf("profile %v screen %q: expected %q, got %q", profile, screen, want, m.ksLabel)
+				}
+			}
+		}
+	}
+}
 
 func TestKillSwitchEffectiveShowsErrorWhileActive(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLanguage(i18n.Fallback) })

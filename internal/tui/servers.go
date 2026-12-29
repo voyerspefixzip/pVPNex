@@ -14,7 +14,10 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const sidebarWidth = 24
+const (
+	sidebarWidth = 24
+	serverJump   = 15
+)
 
 const (
 	cardInnerW = 16
@@ -414,15 +417,13 @@ func (m ServersModel) updateServerList(msg tea.KeyMsg, cfg *config.Config) (Serv
 		m.rebuildGrid()
 		m.saveAndPersist(cfg)
 	case "up", "k":
-		if m.serverIdx > 0 {
-			m.serverIdx--
-			m.ensureListVisible()
-		}
+		m.moveServer(-1)
 	case "down", "j":
-		if m.serverIdx < len(m.filtered)-1 {
-			m.serverIdx++
-			m.ensureListVisible()
-		}
+		m.moveServer(1)
+	case "left":
+		m.moveServer(-serverJump)
+	case "right":
+		m.moveServer(serverJump)
 	case "enter":
 		if len(m.filtered) > 0 && m.serverIdx < len(m.filtered) {
 			server := m.filtered[m.serverIdx]
@@ -463,7 +464,11 @@ func (m *ServersModel) ensureVisible() {
 	}
 }
 
-func (m *ServersModel) ensureListVisible() {
+func (m *ServersModel) moveServer(delta int) {
+	if len(m.filtered) == 0 {
+		return
+	}
+	m.serverIdx = min(max(0, m.serverIdx+delta), len(m.filtered)-1)
 	vis := m.visibleListRows()
 	if m.serverIdx < m.listScrollY {
 		m.listScrollY = m.serverIdx
@@ -625,8 +630,8 @@ func (m ServersModel) viewSidebar() string {
 
 	// --- Nav help ---
 	var navLines []string
-	navLine := func(key, labelKey string) string {
-		return StyleDim.Render(fmt.Sprintf(" %-6s %s", key, i18n.T(labelKey)))
+	navLine := func(key, labelKey string, args ...any) string {
+		return StyleDim.Render(fmt.Sprintf(" %-6s %s", key, i18n.T(labelKey, args...)))
 	}
 	navLines = append(navLines, StyleDim.Render(i18n.T("servers.nav")))
 	navLines = append(navLines, navLine("j/k", "servers.nav_move"))
@@ -636,6 +641,7 @@ func (m ServersModel) viewSidebar() string {
 		navLines = append(navLines, navLine("q", "servers.nav_quick"))
 		navLines = append(navLines, navLine("Q", "servers.nav_last"))
 	} else {
+		navLines = append(navLines, navLine("←/→", "servers.nav_jump", serverJump))
 		navLines = append(navLines, navLine("enter", "servers.nav_connect"))
 		navLines = append(navLines, navLine("q", "servers.nav_best"))
 		navLines = append(navLines, navLine("esc", "servers.nav_back"))

@@ -1,6 +1,6 @@
 # pVPNex
 
-**1.0.0-beta2** · [Build and install](docs/BUILD.md) · [Security](SECURITY.md) ·
+**1.0.0** · [Build and install](docs/BUILD.md) · [Security](SECURITY.md) ·
 [Architecture](docs/PROJECT_SPEC.md) · [Recover network access](docs/BUILD.md#offline-recovery)
 
 pVPNex is an unofficial Proton VPN client for Linux. Use `pvpnex` for the
@@ -19,10 +19,11 @@ This repository is built mainly for my own use. The public repository doesn't sh
 
 ## Release changes
 
-This update adds first-boot protection for offline installs, automatic
-API bootstrap retries and route drift warnings. It also improves
-Stealth recovery, firewall cleanup and live settings updates. Upgrades
-of a running daemon temporarily block non-loopback output and forwarding.
+Since beta2, the login screen highlights kill switch status and warns
+when the firewall differs from the saved setting. In the server list,
+use **←/→** to jump 15 servers at a time.
+
+Upgrades of a running daemon temporarily block non-loopback output and forwarding.
 Use a local console because this includes SSH and LAN traffic.
 
 These changes cover the work on pVPNex since the fork. Some address
@@ -104,7 +105,7 @@ request. Use `pvpnexctl disconnect` to end the tunnel.
 | Main view | **1** Status, **2** Servers, **3** Settings |
 | Login | **Ctrl+K** requests a kill switch change. Confirm with **y** to apply immediately. |
 | Status | **d** disconnects or cancels an attempt. **Esc** also cancels while connecting. |
-| Servers | **/** searches, **Enter** selects, **Esc** goes back. |
+| Servers | **/** searches, **Enter** selects, **Esc** goes back. In a server list, **↑/↓** move one server and **←/→** jump back or forward 15 servers, stopping at either end. |
 | Server filters | **t** Tor, **s** Streaming, **p** P2P, **c** Secure Core |
 | Settings | **s** saves. When leaving with edits, **s** saves, **n** or **Enter** discards, **Esc** stays. |
 
@@ -117,6 +118,11 @@ cause, retry with **s** and check Status. Discarding a draft cannot undo
 a change already saved on disk.
 
 ### Kill switch status
+
+On the login screen, green means the kill switch is on and red means it
+is off. An amber warning indicates a firewall error or a mismatch between
+the saved setting and the live firewall. The text also identifies each
+state on terminals without color.
 
 **Configured** is the saved preference. **Effective** reports the daemon's
 check of the live firewall. Check both fields and any boot or enforcement
