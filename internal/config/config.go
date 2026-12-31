@@ -98,7 +98,31 @@ type ConnectionConfig struct {
 	// and is only removed when killswitch is explicitly disabled.
 	StrictKillSwitch bool `toml:"strict_killswitch"`
 	AutoConnect      bool `toml:"auto_connect"`
+	AutoConnectLast  bool `toml:"auto_connect_last"`
 	Reconnect        bool `toml:"reconnect"`
+}
+
+// AutoConnectMode preserves the legacy boolean: enabled with no target
+// preference selects the best available server.
+func (c ConnectionConfig) AutoConnectMode() string {
+	if !c.AutoConnect {
+		return "off"
+	}
+	if c.AutoConnectLast {
+		return "last-connected"
+	}
+	return "best"
+}
+
+func (c *ConnectionConfig) SetAutoConnectMode(mode string) error {
+	switch mode {
+	case "off", "best", "last-connected":
+		c.AutoConnect = mode != "off"
+		c.AutoConnectLast = mode == "last-connected"
+		return nil
+	default:
+		return fmt.Errorf("expected off, best or last-connected")
+	}
 }
 
 type FeaturesConfig struct {
@@ -109,6 +133,7 @@ type FeaturesConfig struct {
 }
 
 type ServerConfig struct {
+	Favorites        []string `toml:"favorites"`
 	DefaultCountry   string   `toml:"default_country"`
 	PreferP2P        bool     `toml:"prefer_p2p"`
 	PreferSecureCore bool     `toml:"prefer_secure_core"`
@@ -234,6 +259,15 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func (s ServerConfig) IsFavorite(name string) bool {
+	for _, f := range s.Favorites {
+		if strings.EqualFold(name, f) {
+			return true
+		}
+	}
+	return false
 }
 
 func ValidProtocol(p string) bool {

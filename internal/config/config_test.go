@@ -182,6 +182,10 @@ func TestSaveAndLoad(t *testing.T) {
 	cfg.Features.NetShield = 2
 	cfg.Server.DefaultCountry = "CH"
 	cfg.Server.LastServer = "CH#10"
+	cfg.Server.Favorites = []string{"CH#10", "US#5"}
+	if err := cfg.Connection.SetAutoConnectMode("last-connected"); err != nil {
+		t.Fatal(err)
+	}
 	cfg.Server.History = []string{"CH#10", "US#5"}
 	cfg.DNS.CustomDNS = []string{"1.1.1.1", "8.8.8.8"}
 
@@ -205,6 +209,9 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	if loaded.Server.DefaultCountry != "CH" {
 		t.Errorf("default_country = %q, want %q", loaded.Server.DefaultCountry, "CH")
+	}
+	if loaded.Connection.AutoConnectMode() != "last-connected" || len(loaded.Server.Favorites) != 2 || !loaded.Server.IsFavorite("us#5") {
+		t.Fatal("new preferences lost on reload")
 	}
 	if loaded.Server.LastServer != "CH#10" {
 		t.Errorf("last_server = %q, want %q", loaded.Server.LastServer, "CH#10")
@@ -454,5 +461,21 @@ func TestLegacyFeatureConflict(t *testing.T) {
 	c.Features.PortForwarding = true
 	if c.Save() == nil {
 		t.Fatal("saved conflicting features")
+	}
+}
+
+func TestLegacyAutoConnect(t *testing.T) {
+	var conn ConnectionConfig
+	conn.AutoConnect = true
+	if conn.AutoConnectMode() != "best" {
+		t.Fatal("legacy on must map to best")
+	}
+	for _, mode := range []string{"last-connected", "best", "off"} {
+		if err := conn.SetAutoConnectMode(mode); err != nil || conn.AutoConnectMode() != mode {
+			t.Fatal(mode, err)
+		}
+	}
+	if err := conn.SetAutoConnectMode("unknown"); err == nil || conn.AutoConnect {
+		t.Fatal("invalid mode accepted")
 	}
 }

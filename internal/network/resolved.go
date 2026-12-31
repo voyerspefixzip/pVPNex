@@ -17,7 +17,7 @@ type ResolvedBackend struct {
 
 // NewResolvedBackend creates a systemd-resolved DNS backend.
 func NewResolvedBackend() (*ResolvedBackend, error) {
-	conn, err := dbus.SystemBus()
+	conn, err := systemBus()
 	if err != nil {
 		return nil, fmt.Errorf("connect to system D-Bus: %w", err)
 	}
@@ -47,7 +47,7 @@ func (b *ResolvedBackend) SetDNS(ifIndex int, servers []net.IP) error {
 	}
 
 	// SetLinkDNS
-	call := obj.Call("org.freedesktop.resolve1.Manager.SetLinkDNS", 0, int32(ifIndex), dnsServers)
+	call := busCall(obj, "org.freedesktop.resolve1.Manager.SetLinkDNS", int32(ifIndex), dnsServers)
 	if call.Err != nil {
 		return fmt.Errorf("SetLinkDNS: %w", call.Err)
 	}
@@ -58,7 +58,7 @@ func (b *ResolvedBackend) SetDNS(ifIndex int, servers []net.IP) error {
 		RoutOnly bool
 	}
 	domains := []domainEntry{{".", true}}
-	call = obj.Call("org.freedesktop.resolve1.Manager.SetLinkDomains", 0, int32(ifIndex), domains)
+	call = busCall(obj, "org.freedesktop.resolve1.Manager.SetLinkDomains", int32(ifIndex), domains)
 	if call.Err != nil {
 		return fmt.Errorf("SetLinkDomains: %w", call.Err)
 	}
@@ -66,11 +66,11 @@ func (b *ResolvedBackend) SetDNS(ifIndex int, servers []net.IP) error {
 	// SetLinkDefaultRoute — required so the system resolver actually uses the
 	// tunnel link as the default DNS route. Ignoring this used to let
 	// queries continue to the physical-link resolver even after SetLinkDNS.
-	call = obj.Call("org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", 0, int32(ifIndex), true)
+	call = busCall(obj, "org.freedesktop.resolve1.Manager.SetLinkDefaultRoute", int32(ifIndex), true)
 	if call.Err != nil {
 		return fmt.Errorf("SetLinkDefaultRoute: %w", call.Err)
 	}
-	if err := obj.Call("org.freedesktop.resolve1.Manager.FlushCaches", 0).Err; err != nil {
+	if err := busCall(obj, "org.freedesktop.resolve1.Manager.FlushCaches").Err; err != nil {
 		return fmt.Errorf("FlushCaches: %w", err)
 	}
 
@@ -109,7 +109,7 @@ func (b *ResolvedBackend) RevertDNS(ifIndex int) error {
 		return fmt.Errorf("invalid DNS link index")
 	}
 	obj := b.conn.Object("org.freedesktop.resolve1", "/org/freedesktop/resolve1")
-	call := obj.Call("org.freedesktop.resolve1.Manager.RevertLink", 0, int32(ifIndex))
+	call := busCall(obj, "org.freedesktop.resolve1.Manager.RevertLink", int32(ifIndex))
 	if call.Err != nil {
 		var dbusErr dbus.Error
 		if errors.As(call.Err, &dbusErr) && dbusErr.Name == "org.freedesktop.resolve1.NoSuchLink" {

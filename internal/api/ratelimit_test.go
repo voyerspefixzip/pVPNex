@@ -138,3 +138,46 @@ func TestRateLimit_RetryAfterHTTPDate(t *testing.T) {
 		t.Errorf("parseRetryAfter(garbage) = %v, want 0", d)
 	}
 }
+
+func TestRefreshWaitHonorsCancellation(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		_, _ = w.Write([]byte(`{"Code":1000,"AccessToken":"new","RefreshToken":"rotated","UID":"u"}`))
+	}))
+	defer srv.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	c := NewClient(&Session{UID: "u", AccessToken: "old", RefreshToken: "r"})
+	c.SetBaseURL(srv.URL)
+	first := make(chan error, 1)
+	go func() { first <- c.refreshTokens(context.Background(), "old") }()
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("refresh exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh never started")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { second <- c.refreshTokens(ctx, "old") }()
+	select {
+	case err := <-second:
+		if err != context.DeadlineExceeded || hits.Load() != 1 {
+			t.Fatalf("cancelled waiter: %v, requests=%d", err, hits.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter blocked on another refresh")
+	}
+	unblock()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+}

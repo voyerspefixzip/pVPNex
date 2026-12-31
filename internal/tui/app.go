@@ -24,6 +24,7 @@ const (
 	ViewLoading View = iota
 	ViewLogin
 	ViewServers
+	ViewFavorites
 	ViewStatus
 	ViewSettings
 )
@@ -59,10 +60,12 @@ type App struct {
 	settingsLeaveTo View
 
 	// Daemon mode (Phase 3)
-	daemonClient  *ipc.Client
-	daemonMode    bool
-	filterSaving  bool
-	queuedFilters *ipc.SettingsUpdate
+	daemonClient    *ipc.Client
+	daemonMode      bool
+	filterSaving    bool
+	queuedFilters   *ipc.SettingsUpdate
+	favoriteQueue   []string
+	favoriteVersion uint64
 
 	// Standalone mode (Phase 1-2 compat)
 	client     *api.Client
@@ -151,7 +154,7 @@ func (a App) contentHeight() int {
 }
 
 // inputFocused reports whether the visible view has a text field holding
-// focus. Global single-key shortcuts (the 1/2/3 tab switches) must yield
+// focus. Global single-key shortcuts (the 1/2/3/4 tab switches) must yield
 // to it, or digits typed into a field are swallowed as navigation --
 // which is exactly what issue #3 reported for the custom DNS field.
 func (a App) inputFocused() bool {
@@ -160,7 +163,7 @@ func (a App) inputFocused() bool {
 		return a.login.InputFocused()
 	case ViewSettings:
 		return a.settings.InputFocused()
-	case ViewServers:
+	case ViewServers, ViewFavorites:
 		return a.servers.InputFocused()
 	}
 	return false
@@ -183,8 +186,13 @@ func (a App) goToTab(target View) (App, tea.Cmd) {
 			return a, SpinnerTickCmd()
 		}
 		return a, nil
-	case ViewServers:
-		a.view = ViewServers
+	case ViewServers, ViewFavorites:
+		a.view = target
+		a.servers.showFavorites(target == ViewFavorites)
+		if a.daemonClient != nil && len(a.favoriteQueue) == 0 {
+			cmd := a.favoriteCommand("")
+			return a, cmd
+		}
 		return a, nil
 	case ViewSettings:
 		a.view = ViewSettings
@@ -255,7 +263,7 @@ func (a App) saveSettingsAndLeave(target View) (App, tea.Cmd) {
 	}
 	a.settingsLeave = settingsLeaveSaving
 	a.settingsLeaveTo = target
-	if !a.cfg.Connection.KillSwitch && a.settings.baseline.Features != a.cfg.Features {
+	if !a.cfg.Connection.KillSwitch && reconnectRequired(a.settings.baseline, a.cfg) {
 		a.settings.confirm = "save_features"
 		return a, nil
 	}
@@ -356,10 +364,13 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Global tab navigation
 		if a.authenticated && !a.inputFocused() {
 			switch msg.String() {
-			case "1", "2":
+			case "1", "2", "3":
 				target := ViewStatus
 				if msg.String() == "2" {
 					target = ViewServers
+				}
+				if msg.String() == "3" {
+					target = ViewFavorites
 				}
 				if a.view == ViewSettings && preferencesDirty(a.cfg, a.settings.baseline) {
 					a.settingsLeave = settingsLeavePrompt
@@ -367,7 +378,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return a, nil
 				}
 				return a.goToTab(target)
-			case "3":
+			case "4":
 				return a.goToTab(ViewSettings)
 			}
 		}
@@ -415,7 +426,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			a.login.syncFirewall(msg.status)
 		}
-		if a.authenticated && a.view == ViewServers && len(a.serverList) == 0 {
+		if a.authenticated && (a.view == ViewServers || a.view == ViewFavorites) && len(a.serverList) == 0 {
 			return a, tea.Batch(a.nextCheck(), a.loadServersDaemon())
 		}
 		return a, tea.Batch(a.nextCheck(), spin)
@@ -429,6 +440,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionRestoredMsg:
 		a.authenticated = true
 		a.vpnInfo = msg.VPNInfo
+		a.servers.showFavorites(false)
 		a.view = ViewServers
 		a.servers = NewServersModel(a.vpnInfo)
 		a.servers.LoadFilters(a.cfg)
@@ -455,12 +467,39 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.authenticated = true
 		a.vpnInfo = msg.VPNInfo
+		a.servers.showFavorites(false)
 		a.view = ViewServers
 		a.servers = NewServersModel(a.vpnInfo)
 		a.servers.LoadFilters(a.cfg)
 		a.servers.SetSize(a.width, a.contentHeight())
 		return a, a.loadServers()
 
+	case favoriteResult:
+		if msg.version != a.favoriteVersion || msg.client != a.daemonClient || !a.authenticated {
+			return a, nil
+		}
+		a.servers.favoriteErr = msg.err
+		if msg.cfg != nil && a.cfg != nil {
+			a.cfg.Server.LastCountry = msg.cfg.Server.LastCountry
+			a.cfg.Server.Favorites = msg.cfg.Server.Favorites
+			a.servers.favorites = msg.cfg.Server.Favorites
+			a.servers.lastCountry = msg.cfg.Server.LastCountry
+			if a.servers.favoritesOnly {
+				idx := a.servers.serverIdx
+				a.servers.refilterList()
+				if len(a.servers.filtered) > 0 {
+					a.servers.moveServer(min(idx, len(a.servers.filtered)-1))
+				}
+			}
+		}
+		if msg.write && len(a.favoriteQueue) > 0 {
+			a.favoriteQueue = a.favoriteQueue[1:]
+			if len(a.favoriteQueue) > 0 {
+				cmd := a.favoriteCommand(a.favoriteQueue[0])
+				return a, cmd
+			}
+		}
+		return a, nil
 	case filtersSavedMsg:
 		a.filterSaving = false
 		if next := a.queuedFilters; next != nil {
@@ -490,11 +529,12 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// applying or reconnecting failed afterwards.
 		if msg.saved && a.cfg != nil && (msg.merged != nil || a.servers.requireP2P != a.cfg.Features.PortForwarding) {
 			a.servers.LoadFilters(a.cfg)
-			a.servers.requireP2P = a.cfg.Features.PortForwarding
-			a.servers.mode = modeGrid
-			a.servers.searching = false
-			a.servers.filtered = nil
+			idx := a.servers.serverIdx
 			a.servers.rebuildGrid()
+			if a.servers.mode == modeServers {
+				a.servers.refilterList()
+				a.servers.moveServer(idx)
+			}
 		}
 		if a.settingsLeave == settingsLeaveSaving {
 			target := a.settingsLeaveTo
@@ -550,6 +590,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.conn = nil
 			a.status.SetDisconnected()
 			a.servers.SetVPNState("disconnected")
+			a.servers.showFavorites(false)
 			a.view = ViewServers
 			return a, nil
 		}
@@ -585,6 +626,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.status.SetDisconnected()
 		a.servers.SetVPNState("disconnected")
 		a.servers.SetConnectedServer("")
+		a.servers.showFavorites(false)
 		a.view = ViewServers
 		if a.daemonMode {
 			return a.refreshStatus()
@@ -602,6 +644,12 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a.showSession(msg.status)
 		}
 		a.settings.SetAccountInfo(msg.status.Username, msg.status.PlanName)
+		// Refresh CLI edits only when the user has not started a new draft.
+		if msg.startup != nil && a.view == ViewSettings && a.cfg != nil && msg.baseline == a.settings.baseline && !a.settings.busy && !preferencesDirty(a.cfg, a.settings.baseline) {
+			a.cfg.Connection.AutoConnect = msg.startup.AutoConnect
+			a.cfg.Connection.AutoConnectLast = msg.startup.AutoConnectLast
+			a.settings.baseline = copyPreferences(a.cfg)
+		}
 		return a, nil
 	case LogoutMsg:
 		if a.daemonClient == nil {
@@ -622,7 +670,20 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// touches session files itself.
 		a.login, cmd = a.login.UpdateDaemon(msg, a.daemonClient)
 		cmds = append(cmds, cmd)
-	case ViewServers:
+	case ViewServers, ViewFavorites:
+		if key, ok := msg.(tea.KeyMsg); ok && !key.Paste && !a.servers.InputFocused() {
+			if a.view == ViewFavorites && (key.String() == "esc" || key.String() == "backspace") {
+				return a.goToTab(ViewServers)
+			}
+			if key.String() == "f" && a.servers.mode == modeServers && a.servers.serverIdx < len(a.servers.filtered) {
+				name := a.servers.filtered[a.servers.serverIdx].Name
+				a.favoriteQueue = append(a.favoriteQueue, name)
+				if len(a.favoriteQueue) == 1 {
+					cmd = a.favoriteCommand(name)
+				}
+				return a, cmd
+			}
+		}
 		before := a.servers
 		a.servers, cmd = a.servers.Update(msg, a.cfg)
 		if a.cfg != nil && a.daemonClient != nil && (before.filterTor != a.servers.filterTor || before.filterStreaming != a.servers.filterStreaming || before.filterSecureCore != a.servers.filterSecureCore || before.filterP2P != a.servers.filterP2P) {
@@ -677,7 +738,7 @@ func (a App) View() string {
 		)
 	case ViewLogin:
 		content = a.login.View()
-	case ViewServers:
+	case ViewServers, ViewFavorites:
 		content = a.servers.View()
 	case ViewStatus:
 		content = a.status.View()
@@ -743,7 +804,8 @@ func RenderNav(width int, active View, extra string, versions ...string) string 
 	}{
 		{"1", i18n.T("nav.status"), ViewStatus},
 		{"2", i18n.T("nav.servers"), ViewServers},
-		{"3", i18n.T("nav.settings"), ViewSettings},
+		{"3", i18n.T("nav.favorites"), ViewFavorites},
+		{"4", i18n.T("nav.settings"), ViewSettings},
 	}
 
 	activeTab := lipgloss.NewStyle().
@@ -770,6 +832,21 @@ func RenderNav(width int, active View, extra string, versions ...string) string 
 	}
 
 	tabBar := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
+	if width > 0 && lipgloss.Width(brand)+2+lipgloss.Width(tabBar)+lipgloss.Width(extra) > width {
+		parts = nil
+		for _, tab := range tabs {
+			label := tab.key + " " + tab.label
+			if tab.view == active {
+				parts = append(parts, StyleSelected.Render(label))
+			} else {
+				parts = append(parts, StyleDim.Render(label))
+			}
+		}
+		tabBar = strings.Join(parts, "  ")
+		if lipgloss.Width(brand)+2+lipgloss.Width(tabBar) > width {
+			return lipgloss.JoinVertical(lipgloss.Left, brand, tabBar)
+		}
+	}
 	nav := lipgloss.JoinHorizontal(lipgloss.Top, brand, "  ", tabBar, extra)
 	return lipgloss.NewStyle().
 		Width(width).
@@ -884,6 +961,7 @@ func (a App) handleDaemonEvent(evt *ipc.Event) (tea.Model, tea.Cmd) {
 	case "Connecting", "Reconnecting":
 		a.view = ViewStatus
 	case "Disconnected":
+		a.servers.showFavorites(false)
 		a.view = ViewServers
 	case "error", "Error":
 		a.view = ViewStatus
@@ -910,6 +988,39 @@ func (a *App) applySnapshot(s *ipc.StatusData) {
 	}
 }
 
+type favoriteResult struct {
+	client  *ipc.Client
+	version uint64
+	write   bool
+	cfg     *config.Config
+	err     error
+}
+
+// Serialize toggles in key order. A slow tab refresh must not overwrite
+// the acknowledgement for a later edit or a new session.
+func (a *App) favoriteCommand(name string) tea.Cmd {
+	a.favoriteVersion++
+	version, dc := a.favoriteVersion, a.daemonClient
+	return func() tea.Msg {
+		result := favoriteResult{client: dc, version: version, write: name != ""}
+		if dc == nil {
+			result.err = fmt.Errorf("daemon unavailable")
+			return result
+		}
+		if name == "" {
+			data, err := dc.Favorites()
+			if err != nil {
+				result.err = err
+				return result
+			}
+			result.cfg = &config.Config{Server: config.ServerConfig{Favorites: data.Favorites, LastCountry: data.LastCountry}}
+		} else {
+			_, result.cfg, result.err = dc.UpdateSettingsSnapshot(ipc.SettingsUpdate{Scope: "favorite-toggle", Favorite: name})
+		}
+		return result
+	}
+}
+
 func (a App) loadServersDaemon() tea.Cmd {
 	dc := a.daemonClient
 	return func() tea.Msg {
@@ -920,6 +1031,7 @@ func (a App) loadServersDaemon() tea.Cmd {
 		var servers []api.LogicalServer
 		for _, s := range data.Servers {
 			servers = append(servers, api.LogicalServer{
+				Score:       s.Score,
 				Name:        s.Name,
 				ExitCountry: s.Country,
 				City:        s.City,
@@ -948,8 +1060,10 @@ func (a App) connectDaemon(server *api.LogicalServer) tea.Cmd {
 }
 
 type accountInfoMsg struct {
-	status *ipc.StatusData
-	err    error
+	startup  *config.ConnectionConfig
+	baseline *config.Config
+	status   *ipc.StatusData
+	err      error
 }
 
 // accountInfo returns the signed-in login and plan title from local
@@ -970,7 +1084,13 @@ func (a App) fetchAccountInfo() tea.Cmd {
 	dc := a.daemonClient
 	return func() tea.Msg {
 		status, err := dc.Status()
-		return accountInfoMsg{status, err}
+		result := accountInfoMsg{status: status, err: err, baseline: a.settings.baseline}
+		if err == nil && loginState(status) == "" {
+			if cfg, err := dc.Settings(); err == nil {
+				result.startup = &cfg.Connection
+			}
+		}
+		return result
 	}
 }
 
@@ -1061,6 +1181,8 @@ func (a App) showSession(s *ipc.StatusData) (App, tea.Cmd) {
 	a.account, a.plan = s.Username, s.PlanName
 	a.settings = SettingsModel{}
 	a.serverList = nil
+	a.favoriteVersion++
+	a.favoriteQueue = nil
 	a.servers = ServersModel{}
 	a.vpnInfo = nil
 	a.conn = nil

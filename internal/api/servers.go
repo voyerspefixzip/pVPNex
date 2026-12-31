@@ -158,6 +158,17 @@ func FindFastestServer(servers []LogicalServer, filter ServerFilter, userTier in
 	return &filtered[0]
 }
 
+// FindQuickServer prefers the last country but keeps the selected features
+// and excludes the active server even when looking beyond that country.
+func FindQuickServer(servers []LogicalServer, filter ServerFilter, tier int) *LogicalServer {
+	server := FindFastestServer(servers, filter, tier)
+	if server == nil && filter.Country != "" {
+		filter.Country = ""
+		server = FindFastestServer(servers, filter, tier)
+	}
+	return server
+}
+
 // FindServerByName finds a server by its name (e.g., "CH#10").
 func FindServerByName(servers []LogicalServer, name string) *LogicalServer {
 	for i := range servers {

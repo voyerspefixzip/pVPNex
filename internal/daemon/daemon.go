@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -31,6 +32,13 @@ type Daemon struct {
 	runtimeOff atomic.Bool // successful non-strict disconnect only
 	mu         sync.RWMutex
 
+	// controlMu orders user commands across cancellation and replacement.
+	// Workers never take it. They retain connectMu until rollback is complete.
+	controlMu sync.Mutex
+	// Guarded by controlMu. Restored sessions legitimately start at epoch zero.
+	manualEpoch     uint64
+	hasManualIntent bool
+
 	// connectMu serializes doConnect so two overlapping connect requests
 	// cannot race each other into an inconsistent state (F-11 regression
 	// guard). Without this, a second connect arriving while the first is
@@ -39,11 +47,14 @@ type Daemon struct {
 	// switch table is missing (verified reproducible pre-v0.2.1). d.mu
 	// (the data RWMutex) is deliberately NOT held for the full connect
 	// because cmdStatus acquires d.mu.RLock and must stay responsive.
-	connectMu     sync.Mutex
-	attemptCancel context.CancelFunc // guarded by mu, installed before acknowledging connect
-	attemptServer *api.LogicalServer
-	attemptError  string
-	cfgMu         sync.RWMutex
+	connectMu       sync.Mutex
+	attemptCancel   context.CancelFunc // guarded by mu, installed before acknowledging connect
+	attemptServer   *api.LogicalServer
+	attemptProtocol string
+	attemptID       uint64     // only the newest worker can publish a result
+	cfgIO           sync.Mutex // serialize disk transactions separately from status snapshots
+	attemptError    string
+	cfgMu           sync.RWMutex
 
 	// loginMu serializes login/2FA/logout transitions so concurrent IPC
 	// clients cannot interleave pending login state or overwrite a newer
@@ -83,8 +94,9 @@ type Daemon struct {
 	clients   map[*ipc.Conn]chan *ipc.Event
 	clientsMu sync.RWMutex
 
-	sessionNotice string
-	sessionReady  chan struct{} // closed when initSession completes
+	retryExplicitLogout bool // connectMu: only an explicit logout may release filtering on retry
+	sessionNotice       string
+	sessionReady        chan struct{} // closed when initSession completes
 
 	// initBackoff / initNextAttempt pace retryInitSessionIfStuck. Without
 	// them, every netlink event (WiFi roam, DHCP renew, IPv6 RA, carrier
@@ -535,25 +547,8 @@ func (d *Daemon) autoConnect() {
 	d.doAutoConnect()
 }
 
-// doAutoConnect runs the auto-connect logic assuming session init has
-// already completed. Split from autoConnect so a successful late
-// initSession recovery (see retryInitSessionIfStuck) can re-trigger
-// it without waiting on sessionReady, which is already closed.
-func (d *Daemon) doAutoConnect() {
-	d.mu.RLock()
-
-	authenticated := d.client.IsAuthenticated() && d.vpnInfo != nil
-	servers := d.serverList
-	conn := d.conn
-	d.mu.RUnlock()
-
-	if !authenticated || len(servers) == 0 || conn != nil {
-		return
-	}
-
-	// Smart auto-connect: use last country + saved filters to find best server
-	cfg := d.configSnapshot()
-	filter := api.ServerFilter{
+func savedServerFilter(cfg *config.Config) api.ServerFilter {
+	return api.ServerFilter{
 		OnlineOnly: true,
 		Country:    cfg.Server.LastCountry,
 		Tor:        cfg.Server.FilterTor,
@@ -561,7 +556,29 @@ func (d *Daemon) doAutoConnect() {
 		SecureCore: cfg.Server.FilterSecureCore,
 		P2P:        cfg.Server.FilterP2P || cfg.Features.PortForwarding,
 	}
-	server := api.FindFastestServer(servers, filter, d.userTier())
+}
+
+const lastUnavailable = "Last connected server unavailable. Select a server manually."
+
+// Last Connected is an exact choice. Never silently change the exit
+// location or bypass port forwarding requirements if it is unavailable.
+func lastConnectedServer(servers []api.LogicalServer, cfg *config.Config, tier int) *api.LogicalServer {
+	if cfg.Server.LastServer == "" {
+		return nil
+	}
+	server := api.FindServerByName(servers, cfg.Server.LastServer)
+	if server == nil || !server.IsOnline() || server.BestServer() == nil || server.EffectiveTier() > tier || (cfg.Features.PortForwarding && !server.IsP2P()) {
+		return nil
+	}
+	return server
+}
+
+func selectStartupServer(servers []api.LogicalServer, cfg *config.Config, tier int) *api.LogicalServer {
+	if cfg.Connection.AutoConnectLast {
+		return lastConnectedServer(servers, cfg, tier)
+	}
+	filter := savedServerFilter(cfg)
+	server := api.FindFastestServer(servers, filter, tier)
 
 	// Fallback: try without filters, then without country
 	if server == nil {
@@ -569,13 +586,47 @@ func (d *Daemon) doAutoConnect() {
 		filter.Streaming = false
 		filter.SecureCore = false
 		filter.P2P = cfg.Features.PortForwarding
-		server = api.FindFastestServer(servers, filter, d.userTier())
+		server = api.FindFastestServer(servers, filter, tier)
 	}
 	if server == nil {
 		filter.Country = ""
-		server = api.FindFastestServer(servers, filter, d.userTier())
+		server = api.FindFastestServer(servers, filter, tier)
 	}
+	return server
+}
+
+// doAutoConnect runs the auto-connect logic assuming session init has
+// already completed. Split from autoConnect so a successful late
+// initSession recovery (see retryInitSessionIfStuck) can re-trigger
+// it without waiting on sessionReady, which is already closed.
+func (d *Daemon) doAutoConnect() {
+	// Wait for a concurrent settings save, then recheck auth, preferences
+	// and manual intent. A startup notification is not fired twice.
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	d.mu.RLock()
+
+	authenticated := d.client.IsAuthenticated() && d.vpnInfo != nil
+	servers := d.serverList
+	busy := d.conn != nil || d.attemptServer != nil
+	d.mu.RUnlock()
+
+	if !authenticated || len(servers) == 0 || busy || (d.hasManualIntent && d.manualEpoch == d.client.SessionEpoch()) {
+		return
+	}
+
+	// Smart auto-connect: use last country + saved filters to find best server
+	cfg := d.configSnapshot()
+	if !cfg.Connection.AutoConnect {
+		return
+	}
+	server := selectStartupServer(servers, cfg, d.userTier())
 	if server == nil {
+		if cfg.Connection.AutoConnectLast {
+			d.mu.Lock()
+			d.attemptError = lastUnavailable
+			d.mu.Unlock()
+		}
 		log.Printf("Auto-connect: no suitable server found")
 		return
 	}
@@ -604,6 +655,7 @@ var ipcCommandRoles = map[string]ipcRole{
 	"disconnect":      ipcRoleAdmin,
 	"login":           ipcRoleAdmin,
 	"servers":         ipcRoleAdmin,
+	"favorites":       ipcRoleAdmin,
 	"settings":        ipcRoleAdmin,
 	"reload-settings": ipcRoleAdmin,
 	"logout":          ipcRoleAdmin,
@@ -734,6 +786,11 @@ func (d *Daemon) handleCommand(req *ipc.Request, c *ipc.Conn) *ipc.Response {
 		return d.cmdLogin(req.Params, c)
 	case "servers":
 		return d.cmdServers()
+	case "favorites":
+		prefs := d.configSnapshot().Server
+		return &ipc.Response{OK: true, Data: ipc.MarshalData(ipc.FavoritesData{
+			Favorites: prefs.Favorites, LastCountry: prefs.LastCountry,
+		})}
 	case "settings":
 		if len(req.Params) == 0 || string(req.Params) == "null" {
 			return &ipc.Response{OK: true, Data: ipc.MarshalData(d.configSnapshot())}
@@ -751,7 +808,7 @@ func (d *Daemon) handleCommand(req *ipc.Request, c *ipc.Conn) *ipc.Response {
 func (d *Daemon) cmdStatus() *ipc.Response {
 	d.mu.RLock()
 	conn := d.conn
-	pending := d.attemptServer
+	pending, pendingProtocol := d.attemptServer, d.attemptProtocol
 	attemptError := d.attemptError
 	d.mu.RUnlock()
 
@@ -840,6 +897,7 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	}
 	if pending != nil && conn == nil {
 		data.State = "Connecting"
+		data.Protocol = pendingProtocol
 		data.Server = pending.Name
 		data.Country = pending.ExitCountry
 	}
@@ -874,6 +932,8 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 }
 
 func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
 	var p ipc.ConnectParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return &ipc.Response{OK: false, Error: fmt.Sprintf("invalid params: %v", err)}
@@ -890,35 +950,58 @@ func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
 		return &ipc.Response{OK: false, Error: "no servers loaded (not authenticated?)"}
 	}
 
+	cfg, tier := d.configSnapshot(), d.userTier()
 	// Find the requested server
 	var server *api.LogicalServer
-	if p.Server == "fastest" || p.Server == "" {
-		server = api.FindFastestServer(servers, api.ServerFilter{OnlineOnly: true, P2P: d.configSnapshot().Features.PortForwarding}, d.userTier())
-	} else {
+	switch p.Server {
+	case "best":
+		d.mu.RLock()
+		conn := d.conn
+		d.mu.RUnlock()
+		filter := savedServerFilter(cfg)
+		if conn != nil && conn.State() == vpn.StateConnected {
+			filter.ExcludeName = conn.Info().ServerName
+		}
+		server = api.FindQuickServer(servers, filter, tier)
+	case "last", "last-connected":
+		server = lastConnectedServer(servers, cfg, tier)
+	case "fastest", "":
+		server = api.FindFastestServer(servers, api.ServerFilter{OnlineOnly: true, P2P: cfg.Features.PortForwarding}, tier)
+	default:
 		server = api.FindServerByName(servers, p.Server)
 		if server == nil {
 			// Try as country code
 			server = api.FindFastestServer(servers, api.ServerFilter{
-				Country: p.Server, OnlineOnly: true, P2P: d.configSnapshot().Features.PortForwarding,
-			}, d.userTier())
+				Country: p.Server, OnlineOnly: true, P2P: cfg.Features.PortForwarding,
+			}, tier)
 		}
 	}
 
 	if server == nil {
-		return &ipc.Response{OK: false, Error: fmt.Sprintf("server not found: %s", p.Server)}
+		switch p.Server {
+		case "last", "last-connected":
+			return &ipc.Response{Error: lastUnavailable}
+		case "best":
+			return &ipc.Response{Error: "No available server matches the current filters. Try changing the filters."}
+		}
+		return &ipc.Response{Error: fmt.Sprintf("server not found: %s", p.Server)}
 	}
 
+	if !server.IsOnline() || server.BestServer() == nil || server.EffectiveTier() > tier {
+		return &ipc.Response{Error: "server unavailable for this account"}
+	}
+	if err := certificateFeatures(cfg.Features).Check(tier, server, api.FeatureFlags{}); err != nil {
+		return &ipc.Response{Error: err.Error()}
+	}
 	protocol := p.Protocol
 	if protocol == "" {
-		protocol = d.configSnapshot().Connection.Protocol
+		protocol = cfg.Connection.Protocol
 	}
 
-	// Connect in background, return immediately. The doConnect context
-	// is derived from d.ctx so daemon shutdown cancels it, and capped
-	// at connectTimeout so a stuck attempt doesn't hang forever.
 	if err := d.startConnect(server, protocol); err != nil {
 		return &ipc.Response{Error: err.Error()}
 	}
+	d.manualEpoch, d.hasManualIntent = d.client.SessionEpoch(), true
 	return &ipc.Response{OK: true}
 }
 
@@ -927,36 +1010,53 @@ func (d *Daemon) startConnect(server *api.LogicalServer, protocol string) error 
 	if !config.ValidProtocol(protocol) {
 		return fmt.Errorf("invalid protocol")
 	}
-	if !d.connectMu.TryLock() {
-		return fmt.Errorf("VPN operation already in progress")
-	}
 	if !d.verified() {
-		d.connectMu.Unlock()
 		return fmt.Errorf("not authenticated")
 	}
+	d.cancelAttempt()
 	d.launchConnectLocked(server, protocol)
 	return nil
 }
 
-// The caller hands ownership of connectMu to the attempt goroutine.
+// Called under controlMu. Acknowledge scheduling immediately. A queued
+// worker can be superseded or cancelled while the previous tunnel drains.
 func (d *Daemon) launchConnectLocked(server *api.LogicalServer, protocol string) {
-	d.launchAttemptLocked(server, protocol, false)
-}
-
-func (d *Daemon) launchAttemptLocked(server *api.LogicalServer, protocol string, featureSwitch bool) {
-	resume := d.runtimeOff.Swap(false)
 	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
 	d.mu.Lock()
+	d.attemptID++
+	id := d.attemptID
+	epoch := d.client.SessionEpoch()
 	d.attemptCancel = cancel
 	d.attemptServer = server
+	d.attemptProtocol = protocol
 	d.attemptError = ""
 	d.mu.Unlock()
+	// Notify subscribers before route discovery or certificate issuance can block.
+	d.broadcast(&ipc.Event{
+		Type: "state-changed",
+		Data: ipc.MarshalData(ipc.StateChangedData{
+			State:        "Connecting",
+			Server:       server.Name,
+			Country:      server.ExitCountry,
+			EntryCountry: server.EntryCountry,
+		}),
+	})
 	go func() {
+		defer cancel()
+		d.connectMu.Lock()
 		defer d.reconcileKillSwitch()
 		defer d.connectMu.Unlock()
-		defer cancel()
-		var err error
-		if resume && d.configSnapshot().Connection.KillSwitch {
+		d.mu.RLock()
+		current, idleAtStart := id == d.attemptID, d.conn == nil
+		d.mu.RUnlock()
+		if !current {
+			return
+		}
+		err := ctx.Err()
+		if err == nil && (!d.verified() || epoch != d.client.SessionEpoch()) {
+			err = fmt.Errorf("not authenticated")
+		}
+		if err == nil && (d.runtimeOff.Swap(false) || (idleAtStart && d.killSwitchFailure() != "")) && d.configSnapshot().Connection.KillSwitch {
 			err = d.applyStandaloneKillSwitch(true)
 			d.recordKillSwitchResult(err)
 		}
@@ -964,16 +1064,20 @@ func (d *Daemon) launchAttemptLocked(server *api.LogicalServer, protocol string,
 			err = d.doConnect(ctx, server, protocol)
 		}
 		d.mu.Lock()
+		if id != d.attemptID {
+			d.mu.Unlock()
+			return
+		}
 		d.attemptCancel = nil
 		d.attemptServer = nil
+		d.attemptProtocol = ""
 		idle := d.conn == nil
 		if idle && err != nil && ctx.Err() != context.Canceled {
 			d.attemptError = err.Error()
 		}
 		d.mu.Unlock()
-		if err != nil && featureSwitch && idle && d.ctx.Err() == nil && !d.configSnapshot().Connection.StrictKillSwitch && d.configSnapshot().Connection.KillSwitch {
-			d.recordKillSwitchResult(d.finishIdleDisconnect())
-		}
+		// A failed switch is not an explicit disconnect. Keep even a
+		// non-strict runtime policy until the user opts out.
 		if err != nil {
 			state := ipc.StateChangedData{State: "error", Error: err.Error()}
 			if ctx.Err() == context.Canceled {
@@ -984,34 +1088,58 @@ func (d *Daemon) launchAttemptLocked(server *api.LogicalServer, protocol string,
 	}()
 }
 
-func (d *Daemon) cancelAttempt() {
-	d.mu.RLock()
-	cancel := d.attemptCancel
-	d.mu.RUnlock()
-	if cancel != nil {
-		cancel()
+// Invalidate even a worker still queued behind cleanup. It must never
+// publish a state change after the next request has been accepted.
+func (d *Daemon) cancelAttempt() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.attemptCancel == nil {
+		return false
 	}
+	d.attemptCancel()
+	d.attemptID++
+	d.attemptCancel, d.attemptServer, d.attemptProtocol = nil, nil, ""
+	return true
 }
 
 func certificateFeatures(f config.FeaturesConfig) api.CertificateFeatures {
 	return api.CertificateFeatures{NetShieldLevel: f.NetShield, SplitTCP: f.VPNAccelerator, RandomNAT: !f.ModerateNAT, PortForwarding: f.PortForwarding}
 }
 
+func (d *Daemon) publishConfig(next *config.Config) {
+	d.cfgMu.Lock()
+	d.cfg = next
+	d.cfgMu.Unlock()
+}
+
+// Serialize a reload with preferences saved during an attempt. Never
+// hold cfgMu while waiting for the network or for connectMu.
+func (d *Daemon) loadAttemptConfig(ctx context.Context, server *api.LogicalServer) (*config.Config, error) {
+	d.cfgIO.Lock()
+	defer d.cfgIO.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	next, err := config.Load()
+	if err != nil {
+		return nil, fmt.Errorf("reload config: %w", err)
+	}
+	if err := certificateFeatures(next.Features).Check(d.userTier(), server, api.FeatureFlags{}); err != nil {
+		return nil, err
+	}
+	d.publishConfig(next)
+	return next, nil
+}
+
 func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, protocol string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next, err := config.Load()
+	next, err := d.loadAttemptConfig(ctx, server)
 	if err != nil {
-		return fmt.Errorf("reload config: %w", err)
-	}
-	requested := certificateFeatures(next.Features)
-	if err := requested.Check(d.userTier(), server, api.FeatureFlags{}); err != nil {
 		return err
 	}
-	d.cfgMu.Lock()
-	d.cfg = next
-	d.cfgMu.Unlock()
+	requested := certificateFeatures(next.Features)
 	d.mu.Lock()
 	old := d.conn
 	d.conn = nil
@@ -1030,10 +1158,9 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 		}
 	}
 
-	// Cap the initial connect attempt so a stuck handshake or hung
-	// TLS dial can't wedge the daemon forever. Derived from d.ctx so
-	// daemon shutdown still cancels mid-connect.
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dnsBackend, err := network.DetectBackend()
 	if err != nil {
 		return fmt.Errorf("detect network backend: %w", err)
@@ -1044,7 +1171,13 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 		return fmt.Errorf("generate keys: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !vpn.WaitForDefaultRoute(ctx, 90*time.Second) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return fmt.Errorf("network not available: no default route after 90s (is WiFi connected?)")
 	}
 
@@ -1058,12 +1191,17 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 	}
 
 	conn := vpn.NewConnection(d.client, dnsBackend)
-	conn.EnableReconnect(d.cfg.Connection.Reconnect)
-	conn.SetStrictKillSwitch(d.cfg.Connection.StrictKillSwitch)
-	conn.ConfigureFirewall(d.cfg.Firewall.LANPrefixes(), d.cfg.Firewall.AllowDHCPv6)
+	conn.EnableReconnect(next.Connection.Reconnect)
+	conn.SetStrictKillSwitch(next.Connection.StrictKillSwitch)
+	conn.ConfigureFirewall(next.Firewall.LANPrefixes(), next.Firewall.AllowDHCPv6)
 
-	// Wire up event broadcasting
+	// Smart fallback and a cancelled handshake can tear down a partial
+	// tunnel. Only the attempt owner publishes its final result.
+	conn.SuppressDisconnectEvents(true)
 	conn.OnStateChange(func(state vpn.State) {
+		if state == vpn.StateConnecting {
+			return // already announced by launchConnectLocked
+		}
 		var notice string
 		if state == vpn.StateError {
 			if err := conn.Info().LastError; err != nil {
@@ -1087,20 +1225,11 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 		})
 	})
 
-	d.broadcast(&ipc.Event{
-		Type: "state-changed",
-		Data: ipc.MarshalData(ipc.StateChangedData{
-			State:        "Connecting",
-			Server:       server.Name,
-			Country:      server.ExitCountry,
-			EntryCountry: server.EntryCountry,
-		}),
-	})
-
-	if err := conn.Connect(ctx, server, kp, cert, certFeatures, d.cfg.Connection.KillSwitch, protocol, d.cfg.DNS.CustomDNS); err != nil {
+	if err := conn.Connect(ctx, server, kp, cert, certFeatures, next.Connection.KillSwitch, protocol, next.DNS.CustomDNS); err != nil {
 		// Preserve the owner when reversal failed. A later disconnect can
 		// retry network restoration before the idle policy is selected.
 		if conn.State() == vpn.StateError {
+			conn.SuppressDisconnectEvents(false)
 			d.mu.Lock()
 			d.conn = conn
 			d.mu.Unlock()
@@ -1110,10 +1239,19 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 
 	// doConnect verifies protection before publishing StateConnected,
 	// including when a monitor reconnects without going through the daemon.
+	conn.SuppressDisconnectEvents(false)
+	d.cfgIO.Lock()
+	defer d.cfgIO.Unlock()
+	conn.EnableReconnect(d.configSnapshot().Connection.Reconnect)
 	d.mu.Lock()
 	d.conn = conn
 	d.mu.Unlock()
 	d.recordKillSwitchResult(nil)
+	// A late cancellation leaves the verified tunnel with its owner for
+	// serialized teardown. Never write a superseded target to history.
+	if ctx.Err() == context.Canceled {
+		return ctx.Err()
+	}
 
 	// Reload config from disk before saving so we don't clobber settings
 	// changed by the TUI (e.g., kill switch, protocol) with stale values.
@@ -1125,6 +1263,13 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 		latest.AddHistory(server.Name)
 		if err := latest.Save(); err != nil {
 			log.Printf("Connect: could not save last server: %v", err)
+		} else {
+			// Publish only history. Other disk edits require explicit application.
+			current := *d.configSnapshot()
+			current.Server.LastServer = latest.Server.LastServer
+			current.Server.LastCountry = latest.Server.LastCountry
+			current.Server.History = latest.Server.History
+			d.publishConfig(&current)
 		}
 	}
 
@@ -1135,7 +1280,12 @@ func (d *Daemon) doConnect(ctx context.Context, server *api.LogicalServer, proto
 }
 
 func (d *Daemon) cmdDisconnect() *ipc.Response {
-	d.cancelAttempt()
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	if d.client != nil {
+		d.manualEpoch, d.hasManualIntent = d.client.SessionEpoch(), true
+	}
+	pending := d.cancelAttempt()
 	d.connectMu.Lock()
 	defer d.connectMu.Unlock()
 	d.mu.Lock()
@@ -1153,6 +1303,9 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 			}
 			d.runtimeOff.Store(true)
 			d.recordKillSwitchResult(nil)
+		}
+		if pending {
+			d.broadcast(&ipc.Event{Type: "state-changed", Data: ipc.MarshalData(ipc.StateChangedData{State: "Disconnected"})})
 		}
 		return &ipc.Response{OK: true}
 	}
@@ -1261,6 +1414,7 @@ func (d *Daemon) cmdServers() *ipc.Response {
 	entries := make([]ipc.ServerEntry, 0, len(filtered))
 	for _, s := range filtered {
 		entries = append(entries, ipc.ServerEntry{
+			Score:    s.Score,
 			Name:     s.Name,
 			Country:  s.ExitCountry,
 			City:     s.City,
@@ -1275,6 +1429,11 @@ func (d *Daemon) cmdServers() *ipc.Response {
 }
 
 func (d *Daemon) cmdLogout() *ipc.Response {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	if d.client != nil {
+		d.manualEpoch, d.hasManualIntent = d.client.SessionEpoch(), true
+	}
 	d.cancelAttempt()
 	d.connectMu.Lock()
 	defer d.connectMu.Unlock()
@@ -1290,6 +1449,7 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	d.mu.RUnlock()
 	if conn != nil {
 		cleanupErr = conn.Disconnect()
+		d.retryExplicitLogout = cleanupErr != nil
 		if cleanupErr == nil {
 			d.runtimeOff.Store(d.cfg.Connection.KillSwitch && !d.cfg.Connection.StrictKillSwitch)
 			d.mu.Lock()
@@ -1372,46 +1532,72 @@ func settingsSavedFailure(syncErr error, format string, args ...any) *ipc.Respon
 	return resp
 }
 
-func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
-	d.connectMu.Lock()
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			d.connectMu.Unlock()
-		}
-	}()
-	beforeSave := d.configSnapshot()
-	previous := beforeSave.Features
+type settingsChange struct {
+	before, next *config.Config
+	patch        ipc.SettingsUpdate
+	pending      *api.LogicalServer
+	protocol     string
+	syncErr      error
+}
+
+func firewallChanged(a, b *config.Config) bool {
+	return a.Connection.KillSwitch != b.Connection.KillSwitch ||
+		a.Connection.StrictKillSwitch != b.Connection.StrictKillSwitch ||
+		a.Firewall.AllowDHCPv6 != b.Firewall.AllowDHCPv6 ||
+		!slices.Equal(a.Firewall.LANPrefixes(), b.Firewall.LANPrefixes())
+}
+
+// Save before interrupting an attempt. Serialize the read/merge/write with
+// the worker's initial reload and its final last-server history update.
+func (d *Daemon) saveSettings(params json.RawMessage) (*settingsChange, *ipc.Response) {
+	d.cfgIO.Lock()
+	defer d.cfgIO.Unlock()
+	before := d.configSnapshot()
+	previous := before.Features
 	d.mu.RLock()
-	liveConn := d.conn
+	live, pending, protocol := d.conn, d.attemptServer, d.attemptProtocol
 	d.mu.RUnlock()
-	var target *api.LogicalServer
-	if liveConn != nil {
-		target = liveConn.FeatureServer()
+	target := pending
+	if target == nil && live != nil {
+		target = live.FeatureServer()
 	}
-	// Reload config from disk to pick up TUI changes. A parse/read error is
-	// reported to the client instead of silently applying stale settings.
 	next, err := config.Load()
 	if err != nil {
-		return &ipc.Response{Error: fmt.Sprintf("reload config: %v", err)}
+		return nil, &ipc.Response{Error: fmt.Sprintf("reload config: %v", err)}
 	}
 	var patch ipc.SettingsUpdate
 	var saveSyncErr error
 	if len(params) > 0 && string(params) != "null" {
 		if err := json.Unmarshal(params, &patch); err != nil {
-			return &ipc.Response{Error: "invalid settings"}
+			return nil, &ipc.Response{Error: "invalid settings"}
+		}
+		if (patch.Scope == "favorite-add" || patch.Scope == "favorite-toggle") && !next.Server.IsFavorite(patch.Favorite) {
+			d.mu.RLock()
+			state := d.sessionStateLocked()
+			server := api.FindServerByName(d.serverList, patch.Favorite)
+			d.mu.RUnlock()
+			if state == "not_authenticated" {
+				return nil, &ipc.Response{Error: "not authenticated"}
+			}
+			if state != "" {
+				return nil, &ipc.Response{Error: "session verification pending, try again later"}
+			}
+			if server == nil || !server.IsOnline() || server.EffectiveTier() > d.userTier() {
+				return nil, &ipc.Response{Error: "server unavailable for this account"}
+			}
+			patch.Favorite = server.Name
 		}
 		if err := mergeSettings(next, patch); err != nil {
-			return &ipc.Response{Error: err.Error()}
+			return nil, &ipc.Response{Error: err.Error()}
 		}
 		if patch.Scope == "preferences" && ((next.Features.PortForwarding && !previous.PortForwarding) || (next.Features.ModerateNAT && !previous.ModerateNAT)) {
 			if err := certificateFeatures(next.Features).Check(d.userTier(), target, api.FeatureFlags{}); err != nil {
-				return &ipc.Response{Error: err.Error()}
+				return nil, &ipc.Response{Error: err.Error()}
 			}
 		}
 		if err := next.Save(); err != nil {
 			if !config.IsPersisted(err) {
-				return &ipc.Response{Error: fmt.Sprintf("save settings: %v", err)}
+				return nil, &ipc.Response{Error: fmt.Sprintf("save settings: %v", err)}
 			}
 			// Rename already replaced the file; continue applying the new
 			// values and surface the durability warning in the final reply.
@@ -1419,22 +1605,76 @@ func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
 			log.Printf("Settings: %v", err)
 		}
 	}
-	if patch.Scope == "filters" {
-		live := *d.configSnapshot()
-		if err := mergeSettings(&live, patch); err != nil {
-			return settingsSavedFailure(saveSyncErr, "%s", err.Error())
+	if strings.HasPrefix(patch.Scope, "favorite-") || patch.Scope == "auto-connect" {
+		current := *before
+		if patch.Scope == "auto-connect" {
+			current.Connection.AutoConnect = next.Connection.AutoConnect
+			current.Connection.AutoConnectLast = next.Connection.AutoConnectLast
+		} else {
+			current.Server.Favorites = next.Server.Favorites
 		}
-		d.cfgMu.Lock()
-		d.cfg = &live
-		d.cfgMu.Unlock()
+		d.publishConfig(&current)
+		r := &ipc.Response{OK: true}
 		if saveSyncErr != nil {
-			return settingsSavedError("settings saved, %v", saveSyncErr)
+			r = settingsSavedError("settings saved, %v", saveSyncErr)
 		}
-		return &ipc.Response{OK: true}
+		r.Data = ipc.MarshalData(&current)
+		return nil, r
 	}
-	d.cfgMu.Lock()
-	d.cfg = next
-	d.cfgMu.Unlock()
+	if patch.Scope == "filters" {
+		live := *before
+		if err := mergeSettings(&live, patch); err != nil {
+			return nil, settingsSavedFailure(saveSyncErr, "%s", err.Error())
+		}
+		d.publishConfig(&live)
+		if saveSyncErr != nil {
+			return nil, settingsSavedError("settings saved, %v", saveSyncErr)
+		}
+		return nil, &ipc.Response{OK: true}
+	}
+
+	profileChanged := before.Features != next.Features || before.Connection.Protocol != next.Connection.Protocol
+	healthy := d.killSwitchFailure() == "" && vpn.PersistenceError() == nil
+	if pending != nil && healthy && !patch.DisconnectAfterSave && !profileChanged && !firewallChanged(before, next) {
+		// The worker reads the latest reconnect preference when publishing.
+		d.publishConfig(next)
+		if live != nil {
+			live.EnableReconnect(next.Connection.Reconnect)
+		}
+		if saveSyncErr != nil {
+			r := settingsSavedError("settings saved, %v", saveSyncErr)
+			r.Data = ipc.MarshalData(next)
+			return nil, r
+		}
+		return nil, &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
+	}
+	if pending != nil {
+		d.cancelAttempt()
+	}
+	return &settingsChange{before: before, next: next, patch: patch, pending: pending, protocol: protocol, syncErr: saveSyncErr}, nil
+}
+
+func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+
+	// A worker holds connectMu for the entire handshake. Stage its update
+	// first so a replacement can cancel it before waiting for cleanup.
+	change, reply := d.saveSettings(params)
+	if reply != nil {
+		return reply
+	}
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
+	beforeSave, next, patch, saveSyncErr := change.before, change.next, change.patch, change.syncErr
+	d.mu.RLock()
+	liveConn := d.conn
+	d.mu.RUnlock()
+	target := change.pending
+	if target == nil && liveConn != nil {
+		target = liveConn.FeatureServer()
+	}
+	d.publishConfig(next)
 	defer func() {
 		if result != nil && result.Saved {
 			result.Data = ipc.MarshalData(next)
@@ -1443,61 +1683,52 @@ func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
 	if liveConn != nil {
 		liveConn.EnableReconnect(next.Connection.Reconnect)
 	}
-	newKS := d.cfg.Connection.KillSwitch
-	newStrict := d.cfg.Connection.StrictKillSwitch
-	allowedLAN := d.cfg.Firewall.LANPrefixes()
-	allowDHCPv6 := d.cfg.Firewall.AllowDHCPv6
+	newKS := next.Connection.KillSwitch
+	newStrict := next.Connection.StrictKillSwitch
+	allowedLAN := next.Firewall.LANPrefixes()
+	allowDHCPv6 := next.Firewall.AllowDHCPv6
 
-	// The certificate also carries these flags. Retire the old monitor and
-	// its reusable credentials before scheduling a fresh connection.
-	if target != nil && previous != next.Features {
-		liveConn.SuppressDisconnectEvents(true)
-		if err := liveConn.DisconnectForSwitch(); err != nil {
-			liveConn.SuppressDisconnectEvents(false)
-			return settingsSavedFailure(saveSyncErr, "settings saved, disconnect failed: %v", err)
+	profileChanged := beforeSave.Features != next.Features || beforeSave.Connection.Protocol != next.Connection.Protocol
+	policyChanged := firewallChanged(beforeSave, next)
+	// Join a reconnecting monitor before replacing its firewall policy.
+	restart := change.pending != nil || profileChanged || (policyChanged && liveConn != nil && liveConn.State() != vpn.StateConnected)
+	if target != nil && restart {
+		if liveConn != nil {
+			liveConn.SuppressDisconnectEvents(true)
+			if err := liveConn.DisconnectForSwitch(); err != nil {
+				liveConn.SuppressDisconnectEvents(false)
+				return settingsSavedFailure(saveSyncErr, "settings saved, disconnect failed: %v", err)
+			}
+			d.mu.Lock()
+			d.conn = nil
+			d.mu.Unlock()
 		}
-		d.mu.Lock()
-		d.conn = nil
-		d.mu.Unlock()
-		idle := patch.DisconnectAfterSave || !d.verified()
 		var setupErr error
-		if idle && newKS && !newStrict {
+		if patch.DisconnectAfterSave && newKS && !newStrict {
 			setupErr = d.finishIdleDisconnect()
 		} else {
 			setupErr = d.applyStandaloneKillSwitch(newKS)
 		}
-		if err := setupErr; err != nil {
-			d.recordKillSwitchResult(err)
-			return settingsSavedFailure(saveSyncErr, "settings saved, firewall failed: %v", err)
+		d.recordKillSwitchResult(setupErr)
+		if setupErr != nil {
+			return settingsSavedFailure(saveSyncErr, "settings saved, firewall failed: %v", setupErr)
 		}
-		d.recordKillSwitchResult(nil)
-		if patch.DisconnectAfterSave {
-			if saveSyncErr != nil {
-				return settingsSavedError("settings saved, %v", saveSyncErr)
+		if !patch.DisconnectAfterSave {
+			if d.ctx.Err() != nil || !d.verified() {
+				return settingsSavedFailure(saveSyncErr, "settings saved, sign in to reconnect")
 			}
-			return &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
-		}
-		if idle {
-			if saveSyncErr != nil {
-				return settingsSavedError("settings saved, %v; sign in to reconnect", saveSyncErr)
+			protocol := next.Connection.Protocol
+			if change.pending != nil && change.protocol != "" && beforeSave.Connection.Protocol == protocol {
+				protocol = change.protocol
 			}
-			return settingsSavedError("settings saved, sign in to reconnect")
+			d.launchConnectLocked(target, protocol)
 		}
-		// A directory-sync failure is only a durability warning: start the
-		// reconnect for the persisted feature change, then report it.
-		data := ipc.MarshalData(next)
-		handedOff = true
-		d.launchAttemptLocked(target, next.Connection.Protocol, true)
 		if saveSyncErr != nil {
 			return settingsSavedError("settings saved, %v", saveSyncErr)
 		}
-		return &ipc.Response{OK: true, Data: data}
+		return &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
 	}
-	if patch.Scope == "preferences" && previous == next.Features &&
-		beforeSave.Connection.KillSwitch == newKS && beforeSave.Connection.StrictKillSwitch == newStrict &&
-		beforeSave.Connection.Protocol == next.Connection.Protocol &&
-		beforeSave.Firewall.AllowDHCPv6 == allowDHCPv6 && slices.Equal(beforeSave.Firewall.LANPrefixes(), allowedLAN) &&
-		d.killSwitchFailure() == "" && vpn.PersistenceError() == nil {
+	if patch.Scope == "preferences" && !profileChanged && !policyChanged && d.killSwitchFailure() == "" && vpn.PersistenceError() == nil {
 		if saveSyncErr != nil {
 			return settingsSavedError("settings saved, %v", saveSyncErr)
 		}
@@ -1526,7 +1757,7 @@ func (d *Daemon) cmdSettings(params json.RawMessage) (result *ipc.Response) {
 	if saveSyncErr != nil {
 		return settingsSavedError("settings saved, %v", saveSyncErr)
 	}
-	return &ipc.Response{OK: true, Data: ipc.MarshalData(d.cfg)}
+	return &ipc.Response{OK: true, Data: ipc.MarshalData(next)}
 }
 
 func (d *Daemon) userTier() int {
@@ -1581,7 +1812,8 @@ func (d *Daemon) onNetworkChange() {
 	if conn == nil || conn.State() == vpn.StateDisconnected || conn.State() == vpn.StateError {
 		// Only reconcile an existing standalone table. Explicit non-strict
 		// disconnects must not turn the firewall back on.
-		if !d.runtimeOff.Load() && d.cfg.Connection.KillSwitch && len(d.cfg.Firewall.AllowedLAN) > 0 && vpn.VerifyKillSwitch() == nil {
+		cfg := d.configSnapshot()
+		if !d.runtimeOff.Load() && cfg.Connection.KillSwitch && len(cfg.Firewall.AllowedLAN) > 0 && vpn.VerifyKillSwitch() == nil {
 			if d.killSwitchFailure() == "" && vpn.PersistenceError() == nil && vpn.VerifyKillSwitchPolicy(d.startupFirewallPolicy()) == nil {
 				return
 			}
@@ -1730,9 +1962,28 @@ func (d *Daemon) broadcastStats(owner *vpn.Connection) {
 	}
 }
 
+const maxFavorites = 1000
+
 func mergeSettings(dst *config.Config, patch ipc.SettingsUpdate) error {
 	v := patch.Values
 	switch patch.Scope {
+	case "favorite-add", "favorite-remove", "favorite-toggle":
+		name := patch.Favorite
+		if len(name) == 0 || len(name) > 128 || strings.IndexFunc(name, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+			return fmt.Errorf("invalid server name")
+		}
+		exists := dst.Server.IsFavorite(name)
+		remove := patch.Scope == "favorite-remove" || (patch.Scope == "favorite-toggle" && exists)
+		if remove {
+			dst.Server.Favorites = slices.DeleteFunc(slices.Clone(dst.Server.Favorites), func(f string) bool { return strings.EqualFold(f, name) })
+		} else if !exists {
+			if len(dst.Server.Favorites) >= maxFavorites {
+				return fmt.Errorf("favorite limit reached (%d), remove a favorite first", maxFavorites)
+			}
+			dst.Server.Favorites = append(slices.Clone(dst.Server.Favorites), name)
+		}
+	case "auto-connect":
+		return dst.Connection.SetAutoConnectMode(v.Connection.AutoConnectMode())
 	case "killswitch":
 		dst.Connection.KillSwitch = v.Connection.KillSwitch
 	case "preferences":
@@ -1761,8 +2012,10 @@ func mergeSettings(dst *config.Config, patch ipc.SettingsUpdate) error {
 		if before == nil || before.Connection.Reconnect != v.Connection.Reconnect {
 			dst.Connection.Reconnect = v.Connection.Reconnect
 		}
-		if before == nil || before.Connection.AutoConnect != v.Connection.AutoConnect {
-			dst.Connection.AutoConnect = v.Connection.AutoConnect
+		if before == nil || before.Connection.AutoConnectMode() != v.Connection.AutoConnectMode() {
+			if err := dst.Connection.SetAutoConnectMode(v.Connection.AutoConnectMode()); err != nil {
+				return err
+			}
 		}
 		if before == nil || before.Features.NetShield != v.Features.NetShield {
 			dst.Features.NetShield = v.Features.NetShield

@@ -1,6 +1,6 @@
 # pVPNex architecture
 
-This document describes **1.0.0**. Three Linux programs share the
+This document describes **1.1.0**. Three Linux programs share the
 [Go module](../go.mod). The terminal UI (`pvpnex`) and CLI (`pvpnexctl`)
 send requests to a single system service (`pvpnexd`).
 See [build and recovery](BUILD.md) and [security policy](../SECURITY.md).
@@ -84,11 +84,14 @@ Failed enforcement and a disabled preboot unit remain visible through the
 kill-switch status error until resolved. Preboot rules and the marker are
 written before the daemon replaces the runtime table. If a write fails,
 the daemon reports the error and still tries to apply the runtime policy.
-During a server or feature switch, the old connection's internal Disconnecting and Disconnected transitions are
-suppressed. The client follows the new attempt and its result.
+During a server, protocol or feature switch, the daemon suppresses the
+old connection's internal Disconnecting and Disconnected transitions.
+The client follows the new attempt and its result.
 
-Stealth uses Go crypto/tls as unauthenticated cover for WireGuard. The
-separate Local Agent connection uses go-vpn-lib with mutual TLS inside
+Stealth uses Go crypto/tls as unauthenticated cover for WireGuard.
+Closing the transport interrupts pending TCP dials, TLS handshakes and
+retry delays. A reopened transport has a new lifetime, so an old receiver
+cannot acquire the replacement stream. The separate Local Agent connection uses go-vpn-lib with mutual TLS inside
 the tunnel to 10.2.0.1:65432, the selected server domain and the embedded
 CA bundle in internal/vpn/localagent.go. No remote CA configuration is used.
 The connection monitor checks every ten seconds and attempts renewal at the
@@ -174,20 +177,65 @@ The TUI sends the password only in the initial request. An existing identity
 cannot be silently replaced by a second login.
 
 Logout attempts remote revocation and local cleanup independently.
+Automatic session rejection and its cleanup retries preserve enabled
+filtering, including in non-strict mode. Only an explicit logout can
+request non-strict firewall removal during session cleanup.
 Pending local cleanup remains visible after logout and is retried in
 the background. A failed connection attempt remains visible until
 another attempt, an explicit disconnect or logout.
 Removing the installation deletes local credentials without contacting
 the provider to revoke the session. See [session limits](../SECURITY.md#session-and-certificate-limits).
 
+## Server selection and preferences
+
+The shared settings file stores canonical server names under
+`server.favorites`. The daemon validates additions against the verified
+account's server list. The `favorite-add`, `favorite-remove` and
+`favorite-toggle` settings scopes update one name per disk transaction.
+The limit of 1,000 entries applies to new additions only. The read-only
+`favorites` IPC command requires the same administrator role as `settings`
+and returns only favorite names and the last country. Removing an offline
+entry is supported. Favorites and startup preferences
+do not require a new certificate or a new tunnel.
+
+The existing `connection.auto_connect` switch defaults to false.
+When enabled, `connection.auto_connect_last` selects the exact last
+successful server instead of the usual Best selection. Missing fields
+default to false. The `auto-connect` settings scope updates both flags
+together. The last target must still be online and eligible for this
+account and the requested features. It never falls back to another exit.
+Clients can use `connect best` or `connect last` without changing startup
+preferences. The server list includes scores for consistent ranking.
+
+The TUI sorts display copies of the eligible servers. Load (the default)
+and Name share a direction. Best always sorts by ascending score, then
+ascending load. A country card uses its lowest eligible load for Load
+and its top-ranked server for Best and quick connect. Country names
+follow the current UI language's collation, including when loads are
+equal. Country codes break ties between equivalent translations.
+Changing the view order does not write settings or alter automatic selection.
+
 ## Feature application and ingress security
 
-The daemon serializes preference changes with connect and disconnect.
-A changed certificate profile (including NetShield) retires the monitor,
-forwarder and old connection. A new attempt owns the connect lock until
-completion. A successful settings response confirms persistence and
-scheduling. If the daemon already wrote the configuration file but applying
-or reconnecting failed, the error response sets `saved` to true. Clients must
+The daemon orders explicit connection and settings commands separately
+from the lock that protects tunnel setup and rollback. A valid replacement
+cancels the pending attempt before waiting for that lock. The daemon acknowledges the queued target immediately. Only the newest
+worker may start network setup after cleanup and a session recheck. Status and state events
+report the pending destination during route discovery. Internal teardown
+does not announce a user disconnect. A failed switch keeps enabled filtering
+active even in non-strict mode.
+
+The daemon validates and persists edits before interrupting a pending
+attempt. Filters and unrelated preferences can be merged during setup.
+A changed protocol or certificate profile (including NetShield) retires
+the monitor, forwarder and old connection. Firewall changes during setup
+also restart the pending attempt under the updated policy. Disabling
+automatic reconnect interrupts retry waits without stopping a healthy
+tunnel or preventing the first planned certificate rotation attempt.
+
+A successful settings response confirms persistence and scheduling.
+If the daemon already wrote the configuration file but applying or
+reconnecting failed, the error response sets `saved` to true. Clients must
 use the merged preferences returned by the daemon for their saved
 baseline while still showing any apply error. This preserves changes
 made by another client to fields the current user did not edit. An absent or
@@ -195,7 +243,7 @@ false `saved` means persistence is unconfirmed. If `Config.Save` renamed the
 file but failed to sync its directory, settings are still reported as saved
 with the durability error attached. The connection result arrives
 separately via events. The optional IPC field DisconnectAfterSave suppresses
-that attempt when saving feature edits for logout. Clients should upgrade
+that attempt when saving edits for logout. Clients should upgrade
 with the daemon.
 
 The existing Proton clientconfig endpoint is queried before certificate

@@ -89,6 +89,7 @@ type Connection struct {
 	// Reconnection state
 	reconnect       bool
 	reconnectCancel context.CancelFunc
+	retryCancel     context.CancelFunc // current automatic retry, never the monitor
 	monitorDone     chan struct{}
 	lastServer      *api.LogicalServer
 	lastCertFeats   api.CertificateFeatures
@@ -340,6 +341,9 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 	stealthPort := stealth.DefaultStealthPort
 	if protocol == "stealth" {
 		clientCfg, cfgErr := c.client.GetClientConfig(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if cfgErr == nil && len(clientCfg.DefaultPorts.WireGuard.TCP) > 0 {
 			stealthPort = clientCfg.DefaultPorts.WireGuard.TCP[0]
 		}
@@ -510,7 +514,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 	// for this process. The next boot repeats DoH discovery. This
 	// keeps the pinned list from going stale if Proton rotates API IPs.
 	if enableKillSwitch {
-		if ips, err := ResolveAPIHosts(c.client.BaseURL()); err == nil && len(ips) > 0 {
+		if ips, err := resolveAPIHosts(ctx, c.client.BaseURL()); err == nil && len(ips) > 0 {
 			if err := c.refreshAPISet(ips); err != nil {
 				return err
 			}
@@ -534,6 +538,9 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 
 	if err := c.dnsBackend.VerifyDNS(); err != nil {
 		return fmt.Errorf("verify DNS: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if certFeatures.PortForwarding {
 		// The lease worker outlives the connect call and stops before tunnel teardown.
@@ -770,7 +777,11 @@ func (c *Connection) RepairKillSwitch() error {
 // The monitor reads the preference at each recovery decision.
 func (c *Connection) EnableReconnect(enabled bool) {
 	c.mu.Lock()
+	changed := c.reconnect != enabled
 	c.reconnect = enabled
+	if changed && !enabled && c.retryCancel != nil {
+		c.retryCancel()
+	}
 	c.mu.Unlock()
 }
 
@@ -930,7 +941,7 @@ func (c *Connection) monitorConnection() {
 					return
 				}
 				c.setState(StateReconnecting)
-				c.doReconnect(ctx)
+				c.doReconnect(ctx, false)
 			case <-ctx.Done():
 				return
 			case <-c.wakeCh:
@@ -957,7 +968,7 @@ func (c *Connection) monitorConnection() {
 					if c.onLog != nil {
 						c.onLog("Network unavailable after change, reconnecting...")
 					}
-					c.doReconnect(ctx)
+					c.doReconnect(ctx, false)
 					missedHandshakes = 0
 					continue
 				}
@@ -975,7 +986,7 @@ func (c *Connection) monitorConnection() {
 					if c.onLog != nil {
 						c.onLog("Connection stale after network or wake event, reconnecting...")
 					}
-					c.doReconnect(ctx)
+					c.doReconnect(ctx, false)
 					missedHandshakes = 0
 					continue
 				}
@@ -999,7 +1010,7 @@ func (c *Connection) monitorConnection() {
 					if c.reconnectEnabled() {
 						// doReconnect stops on ownership conflicts during teardown.
 						c.setState(StateReconnecting)
-						c.doReconnect(ctx)
+						c.doReconnect(ctx, false)
 						continue
 					}
 					c.setError(errors.Join(err, c.teardown(true)))
@@ -1015,7 +1026,7 @@ func (c *Connection) monitorConnection() {
 						return
 					}
 					c.setState(StateReconnecting)
-					c.doReconnect(ctx)
+					c.doReconnect(ctx, false)
 					continue
 				}
 				if renewalDue(cert, now) && !now.Before(nextRenewal) {
@@ -1043,7 +1054,7 @@ func (c *Connection) monitorConnection() {
 						c.lastCert = fresh
 						c.mu.Unlock()
 						c.setState(StateReconnecting)
-						c.doReconnect(ctx)
+						c.doReconnect(ctx, true)
 						missedHandshakes = 0
 						continue
 					}
@@ -1066,7 +1077,7 @@ func (c *Connection) monitorConnection() {
 					if c.onLog != nil {
 						c.onLog("Connection stale, reconnecting...")
 					}
-					c.doReconnect(ctx)
+					c.doReconnect(ctx, false)
 					missedHandshakes = 0
 					continue
 				}
@@ -1080,7 +1091,7 @@ var errReconnectCleanup = errors.New("reconnect cleanup failed")
 // doReconnect attempts to reconnect with exponential backoff.
 // A planned certificate rotation gets one attempt even if automatic
 // reconnect is off. Automatic retries consult the live preference.
-func (c *Connection) doReconnect(ctx context.Context) {
+func (c *Connection) doReconnect(parent context.Context, renewal bool) {
 	c.mu.RLock()
 	server := c.lastServer
 	certFeats := c.lastCertFeats
@@ -1111,19 +1122,43 @@ func (c *Connection) doReconnect(ctx context.Context) {
 	maxBackoff := 2 * time.Minute
 	// Wall-clock time of the last reconnectAttempt, used to enforce
 	// minReconnectInterval regardless of how often wakeCh is poked.
-	var lastAttempt time.Time
+	var lastAttempt, retryAfter time.Time
+
+	// A preference change must wake both the route wait and any API
+	// cooldown without stopping the monitor of a healthy connection.
+	ctx, cancel := context.WithCancel(parent)
+	defer func() {
+		c.mu.Lock()
+		c.retryCancel = nil
+		c.mu.Unlock()
+		cancel()
+	}()
 
 retryLoop:
 	for attempt := 1; ; attempt++ {
-		select {
-		case <-ctx.Done():
+		if parent.Err() != nil {
 			return
-		default:
 		}
-
-		if attempt > 1 && !c.reconnectEnabled() {
+		c.mu.Lock()
+		enabled := c.reconnect
+		if enabled && ctx.Err() != nil {
+			// Off then on while unwinding the previous retry.
+			cancel()
+			ctx, cancel = context.WithCancel(parent)
+		}
+		c.retryCancel = cancel
+		c.mu.Unlock()
+		if !enabled && (!renewal || attempt > 1 || ctx.Err() != nil) {
 			c.setError(errors.New("automatic reconnect disabled"))
 			return
+		}
+		// Re-enabling after cancellation must not bypass a provider cooldown.
+		if wait := time.Until(retryAfter); wait > 0 {
+			select {
+			case <-ctx.Done():
+				continue
+			case <-time.After(wait):
+			}
 		}
 		// Wait for the underlying network before burning an attempt
 		log.Printf("Reconnect: waiting for network...")
@@ -1131,9 +1166,8 @@ retryLoop:
 			log.Printf("Reconnect: network still not available, retrying wait...")
 			continue
 		}
-		if attempt > 1 && !c.reconnectEnabled() {
-			c.setError(errors.New("automatic reconnect disabled"))
-			return
+		if ctx.Err() != nil {
+			continue
 		}
 		log.Printf("Reconnect: network is back")
 
@@ -1155,6 +1189,9 @@ retryLoop:
 				c.onLog("Reconnected successfully")
 			}
 			return
+		}
+		if ctx.Err() != nil && !errors.Is(err, errReconnectCleanup) {
+			continue
 		}
 		log.Printf("Reconnect attempt %d failed: %v", attempt, err)
 		if !c.reconnectEnabled() || errors.Is(err, errFeaturePolicy) || errors.Is(err, errReconnectCleanup) {
@@ -1178,6 +1215,7 @@ retryLoop:
 			if wait < certRateLimitCooldown {
 				wait = certRateLimitCooldown
 			}
+			retryAfter = time.Now().Add(wait)
 			log.Printf("Reconnect: cert API is rate-limiting us, waiting %s before retry", wait)
 			if c.onLog != nil {
 				c.onLog(fmt.Sprintf("Cert API rate-limited, waiting %s...", wait.Round(time.Second)))
@@ -1196,13 +1234,13 @@ retryLoop:
 		if !isCertRateLimit(err) {
 			select {
 			case <-ctx.Done():
-				return
+				continue retryLoop
 			case <-c.wakeCh:
 				// Honor the wake, but keep a hard floor between attempts.
 				if since := time.Since(lastAttempt); since < minReconnectInterval {
 					select {
 					case <-ctx.Done():
-						return
+						continue retryLoop
 					case <-time.After(minReconnectInterval - since):
 					}
 				}
@@ -1216,7 +1254,7 @@ retryLoop:
 			// Rate-limited: ignore wake pokes entirely and wait it out.
 			select {
 			case <-ctx.Done():
-				return
+				continue retryLoop
 			case <-time.After(wait):
 			}
 		}

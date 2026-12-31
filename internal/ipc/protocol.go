@@ -66,7 +66,8 @@ type ConnectParams struct {
 
 // SettingsUpdate separates UI preferences from daemon-owned history and LAN policy.
 type SettingsUpdate struct {
-	DisconnectAfterSave bool // logout retires any old tunnel without scheduling a replacement
+	Favorite            string `json:"Favorite,omitempty"`
+	DisconnectAfterSave bool   // logout retires any old tunnel without scheduling a replacement
 	Scope               string
 	Before              *config.Config
 	Values              config.Config
@@ -78,6 +79,12 @@ type SettingsSetParams struct {
 }
 
 // --- Response data types ---
+
+// FavoritesData omits connection history and unrelated preferences.
+type FavoritesData struct {
+	Favorites   []string `json:"favorites"`
+	LastCountry string   `json:"last_country"`
+}
 
 type StatusData struct {
 	ConnectionError string   `json:"connection_error,omitempty"`
@@ -113,13 +120,14 @@ type StatusData struct {
 }
 
 type ServerEntry struct {
-	Name     string `json:"name"`
-	Country  string `json:"country"`
-	City     string `json:"city,omitempty"`
-	Load     int    `json:"load"`
-	Tier     int    `json:"tier"`
-	Features int    `json:"features"`
-	Online   bool   `json:"online"`
+	Score    float64 `json:"score,omitempty"`
+	Name     string  `json:"name"`
+	Country  string  `json:"country"`
+	City     string  `json:"city,omitempty"`
+	Load     int     `json:"load"`
+	Tier     int     `json:"tier"`
+	Features int     `json:"features"`
+	Online   bool    `json:"online"`
 }
 
 type ServersData struct {

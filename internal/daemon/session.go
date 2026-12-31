@@ -52,6 +52,12 @@ func (d *Daemon) clearRejectedSession() {
 // Certificate issuance may fail on a connection worker or monitor. Run cleanup
 // separately so that stopping the monitor never waits for its own goroutine.
 func (d *Daemon) expireSession(epoch uint64) {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	if d.client.SessionEpoch() != epoch || !d.client.IsAuthenticated() {
+		return
+	}
+	d.cancelAttempt()
 	d.connectMu.Lock()
 	defer d.connectMu.Unlock()
 	d.loginMu.Lock()
@@ -66,7 +72,9 @@ func (d *Daemon) expireSession(epoch uint64) {
 	conn := d.conn
 	d.mu.RUnlock()
 	if conn != nil {
-		if err := conn.Disconnect(); err != nil {
+		// Session rejection is involuntary, including during a switch.
+		d.retryExplicitLogout = false
+		if err := conn.DisconnectForSwitch(); err != nil {
 			log.Printf("Expired session network cleanup failed: %v", err)
 			d.mu.Lock()
 			d.sessionNotice = "cleanup_failed"
@@ -192,14 +200,19 @@ func (d *Daemon) retryLogoutCleanup() {
 		return
 	}
 	if conn != nil {
-		if err := conn.Disconnect(); err != nil {
+		if d.retryExplicitLogout {
+			if err := conn.Disconnect(); err != nil {
+				return
+			}
+			d.retryExplicitLogout = false
+			cfg := d.configSnapshot()
+			d.runtimeOff.Store(cfg.Connection.KillSwitch && !cfg.Connection.StrictKillSwitch)
+		} else if err := conn.DisconnectForSwitch(); err != nil {
 			return
 		}
 		d.mu.Lock()
 		d.conn = nil
 		d.mu.Unlock()
-		cfg := d.configSnapshot()
-		d.runtimeOff.Store(cfg.Connection.KillSwitch && !cfg.Connection.StrictKillSwitch)
 	}
 	// A failed file deletion can outlive the connection. Never delete a
 	// replacement session, or hold the daemon state lock over disk I/O.

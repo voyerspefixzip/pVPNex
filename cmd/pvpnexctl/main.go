@@ -39,9 +39,10 @@ func main() {
 		os.Exit(2)
 	}
 	var server, protocol string
+	var yes bool
 	if os.Args[1] == "connect" {
 		var err error
-		server, protocol, err = parseConnect(os.Args[2:])
+		server, protocol, yes, err = parseConnect(os.Args[2:])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
@@ -59,7 +60,12 @@ func main() {
 	case "status":
 		cmdStatus(client)
 	case "connect":
-		cmdConnect(client, server, protocol)
+		cmdConnect(client, server, protocol, yes)
+	case "favorites", "favorite", "auto-connect", "autoconnect":
+		if err := cmdPreferences(client, os.Args[1], os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "disconnect":
 		cmdDisconnect(client)
 	case "servers":
@@ -79,6 +85,12 @@ func usage() {
 	fmt.Println("Commands:")
 	fmt.Println("  status                  Show VPN connection status")
 	fmt.Println("  connect [server]        Connect to a server (name, country, or 'fastest')")
+	fmt.Println("  connect best|last       Use saved best-server preferences or the last successful server")
+	fmt.Println("  favorites [list]        List saved server names")
+	fmt.Println("  favorites add|remove|toggle NAME")
+	fmt.Println("  favorite NAME           Toggle a favorite")
+	fmt.Println("  favorites connect NAME [--yes]")
+	fmt.Println("  auto-connect [off|best|last-connected]  Show or set startup mode")
 	fmt.Println("  disconnect              Disconnect from VPN")
 	fmt.Println("  servers                 List available servers")
 	fmt.Println("  login [username]        Sign in with hidden password and 2FA prompts")
@@ -86,6 +98,7 @@ func usage() {
 	fmt.Println("  help                    Show this help message")
 	fmt.Println()
 	fmt.Println("Options:")
+	fmt.Println("  --yes                   Confirm replacement of an active tunnel for any connect target")
 	fmt.Println("  --protocol <p>          Protocol: smart, wireguard, stealth")
 	fmt.Println("  --format waybar         Output status in waybar JSON format")
 	fmt.Println("  -v, --version           Print version and exit")
@@ -209,17 +222,20 @@ func outputWaybar(status *ipc.StatusData) {
 	fmt.Println(string(data))
 }
 
-func parseConnect(args []string) (string, string, error) {
+func parseConnect(args []string) (string, string, bool, error) {
 	server, protocol := "", ""
+	yes := false
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--protocol" {
+		if args[i] == "--yes" && !yes {
+			yes = true
+		} else if args[i] == "--protocol" {
 			i++
 			if i >= len(args) || protocol != "" || !config.ValidProtocol(args[i]) {
-				return "", "", fmt.Errorf("expected --protocol smart, wireguard or stealth")
+				return "", "", false, fmt.Errorf("expected --protocol smart, wireguard or stealth")
 			}
 			protocol = args[i]
 		} else if server != "" || strings.HasPrefix(args[i], "-") || args[i] == "" {
-			return "", "", fmt.Errorf("usage: pvpnexctl connect [server] [--protocol smart|wireguard|stealth]")
+			return "", "", false, fmt.Errorf("usage: pvpnexctl connect [server] [--yes] [--protocol smart|wireguard|stealth]")
 		} else {
 			server = args[i]
 		}
@@ -227,10 +243,28 @@ func parseConnect(args []string) (string, string, error) {
 	if server == "" {
 		server = "fastest"
 	}
-	return server, protocol, nil
+	return server, protocol, yes, nil
 }
 
-func cmdConnect(client *ipc.Client, server, protocol string) {
+func cmdConnect(client *ipc.Client, server, protocol string, yes bool) {
+	if !yes {
+		status, err := client.Status()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if status.State == "Connected" {
+			if !term.IsTerminal(os.Stdin.Fd()) {
+				fmt.Fprintln(os.Stderr, "VPN already connected. Pass --yes to switch servers.")
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "Switch from %s? This interrupts the current tunnel. [y/N] ", status.Server)
+			var answer string
+			if _, err := fmt.Scanln(&answer); err != nil || !strings.EqualFold(answer, "y") {
+				return
+			}
+		}
+	}
 	fmt.Printf("Connecting to %s...\n", server)
 	if err := client.Connect(server, protocol); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -247,6 +281,83 @@ func cmdDisconnect(client *ipc.Client) {
 	fmt.Println("Disconnected.")
 }
 
+func cmdPreferences(client *ipc.Client, command string, args []string) error {
+	if command == "auto-connect" || command == "autoconnect" {
+		if len(args) == 0 {
+			cfg, err := client.Settings()
+			if err != nil {
+				return err
+			}
+			fmt.Println(cfg.Connection.AutoConnectMode())
+			return nil
+		}
+		if len(args) != 1 {
+			return fmt.Errorf("usage: pvpnexctl auto-connect [off|best|last-connected]")
+		}
+		mode := strings.ToLower(args[0])
+		if mode == "last" {
+			mode = "last-connected"
+		}
+		update := ipc.SettingsUpdate{Scope: "auto-connect"}
+		if err := update.Values.Connection.SetAutoConnectMode(mode); err != nil {
+			return err
+		}
+		if err := client.UpdateSettings(update); err != nil {
+			return err
+		}
+		fmt.Println("Auto Connect:", mode)
+		return nil
+	}
+	if len(args) == 0 || (len(args) == 1 && args[0] == "list") {
+		prefs, err := client.Favorites()
+		if err != nil {
+			return err
+		}
+		for _, name := range prefs.Favorites {
+			fmt.Println(name)
+		}
+		return nil
+	}
+	if command == "favorite" && len(args) == 1 {
+		args = []string{"toggle", args[0]}
+	}
+	yes := len(args) == 3 && args[0] == "connect" && args[2] == "--yes"
+	if (len(args) != 2 && !yes) || args[1] == "" || strings.HasPrefix(args[1], "-") {
+		return fmt.Errorf("usage: pvpnexctl favorites [list|add NAME|remove NAME|toggle NAME|connect NAME [--yes]]")
+	}
+	name := args[1]
+	switch args[0] {
+	case "add", "remove", "toggle":
+		_, cfg, err := client.UpdateSettingsSnapshot(ipc.SettingsUpdate{Scope: "favorite-" + args[0], Favorite: name})
+		if err != nil {
+			return err
+		}
+		if cfg == nil {
+			return fmt.Errorf("daemon did not return favorites")
+		}
+		for _, saved := range cfg.Server.Favorites {
+			if strings.EqualFold(saved, name) {
+				fmt.Println("Favorite:", saved)
+				return nil
+			}
+		}
+		fmt.Println("Removed:", name)
+		return nil
+	case "connect":
+		prefs, err := client.Favorites()
+		if err != nil {
+			return err
+		}
+		if !(config.ServerConfig{Favorites: prefs.Favorites}).IsFavorite(name) {
+			return fmt.Errorf("server is not a favorite")
+		}
+		cmdConnect(client, name, "", yes)
+		return nil
+	default:
+		return fmt.Errorf("unknown favorites action")
+	}
+}
+
 func cmdServers(client *ipc.Client) {
 	data, err := client.Servers()
 	if err != nil {
@@ -260,9 +371,18 @@ func cmdServers(client *ipc.Client) {
 		country = strings.ToUpper(os.Args[2])
 	}
 
-	fmt.Printf("%-14s %-4s %5s  %s\n", "NAME", "CC", "LOAD", "FEATURES")
+	prefs, err := client.Favorites()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("  %-14s %-4s %5s  %s\n", "NAME", "CC", "LOAD", "FEATURES")
 	fmt.Println(strings.Repeat("-", 50))
 
+	favorites := make(map[string]bool, len(prefs.Favorites))
+	for _, name := range prefs.Favorites {
+		favorites[strings.ToUpper(name)] = true
+	}
 	for _, s := range data.Servers {
 		if !s.Online {
 			continue
@@ -270,7 +390,11 @@ func cmdServers(client *ipc.Client) {
 		if country != "" && s.Country != country {
 			continue
 		}
-		fmt.Printf("%-14s %-4s %4d%%  %s\n", s.Name, s.Country, s.Load, featureStr(s.Features))
+		mark := " "
+		if favorites[strings.ToUpper(s.Name)] {
+			mark = "*"
+		}
+		fmt.Printf("%s %-14s %-4s %4d%%  %s\n", mark, s.Name, s.Country, s.Load, featureStr(s.Features))
 	}
 }
 

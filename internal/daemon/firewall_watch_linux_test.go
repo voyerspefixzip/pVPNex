@@ -3,9 +3,13 @@ package daemon
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"pvpnex/internal/api"
 	"pvpnex/internal/config"
@@ -13,7 +17,8 @@ import (
 	"pvpnex/internal/vpn"
 )
 
-func TestIsolatedFirewallTransitions(t *testing.T) {
+func requireFirewallLab(t *testing.T) {
+	t.Helper()
 	if os.Getenv("PVPNEX_FIREWALL_TEST") != "1" {
 		t.Skip("requires disposable mount and network namespaces")
 	}
@@ -29,6 +34,10 @@ func TestIsolatedFirewallTransitions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestIsolatedFirewallTransitions(t *testing.T) {
+	requireFirewallLab(t)
 	check := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -56,6 +65,21 @@ func TestIsolatedFirewallTransitions(t *testing.T) {
 	const rules = "/var/lib/pvpnex/preboot.nft"
 	check(d.applyStandaloneKillSwitch(true))
 	assertState("baseline", true)
+	// A failed cleanup after automatic session rejection is not an
+	// explicit request to release non-strict filtering.
+	d.conn = vpn.NewConnection(d.client, nil)
+	d.sessionNotice = "cleanup_failed"
+	d.retryLogoutCleanup()
+	if d.conn != nil || d.sessionNotice != "" || d.runtimeOff.Load() {
+		t.Fatal("automatic session cleanup opted out of protection")
+	}
+	assertState("automatic cleanup retains non-strict filtering", true)
+	d.conn = vpn.NewConnection(d.client, nil)
+	d.sessionNotice = "cleanup_failed"
+	d.retryExplicitLogout = true
+	d.retryLogoutCleanup()
+	assertState("explicit logout retry releases non-strict filtering", false)
+	check(d.applyStandaloneKillSwitch(true))
 	New(cfg, api.NewClient(nil), nil).Stop()
 	assertState("non-strict service stop retains active protection", true)
 	const conflict = "/etc/resolv.conf.pvpnex.bak"
@@ -226,5 +250,317 @@ func TestReloadSettingsAuthorization(t *testing.T) {
 	root := ipc.PeerCredentials{}
 	if !ipcCommandAuthorized(root, "reload-settings") || ipcCommandAuthorized(root, "unknown") {
 		t.Fatal("reload must require the same role as settings")
+	}
+}
+
+// Cancel queued work and wait for any worker already in the connection
+// critical section before releasing the test namespaces.
+func stopIsolatedDaemon(t *testing.T, d *Daemon) {
+	t.Helper()
+	d.cancel()
+	d.cancelAttempt()
+	d.connectMu.Lock()
+	defer d.connectMu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.conn != nil || d.attemptServer != nil {
+		t.Error("unexpected tunnel or pending target at teardown")
+	}
+}
+
+// The private network has no default route, so each real worker must wait
+// until replaced. Do not rely on a reachable VPN endpoint or a sleep.
+func TestIsolatedPendingChanges(t *testing.T) {
+	requireFirewallLab(t)
+	if err := config.EnsureSystemDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver 192.0.2.1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Connection.StrictKillSwitch = false
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	d := New(cfg, api.NewClient(&api.Session{UID: "u", AccessToken: "test"}), nil)
+	d.vpnInfo = &api.VPNInfoResponse{}
+	events := make(chan *ipc.Event, 64)
+	d.clients[&ipc.Conn{}] = events
+	online := []api.PhysicalServer{{Status: 1, EntryIP: "192.0.2.2"}}
+	d.serverList = []api.LogicalServer{
+		{Name: "DE#1", Status: 1, Servers: online},
+		{Name: "FR#2", Status: 1, Servers: online},
+		{Name: "US#3", Status: 1},
+	}
+	t.Cleanup(func() { stopIsolatedDaemon(t, d) })
+	if err := d.applyStandaloneKillSwitch(true); err != nil {
+		t.Fatal(err)
+	}
+	call := func(name string, params any) *ipc.Response {
+		t.Helper()
+		done := make(chan *ipc.Response, 1)
+		go func() { done <- d.handleCommand(&ipc.Request{Command: name, Params: ipc.MarshalData(params)}, nil) }()
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s blocked behind the pending tunnel", name)
+		}
+		return nil
+	}
+	want := func(name, protocol string) {
+		t.Helper()
+		var status ipc.StatusData
+		if err := json.Unmarshal(d.cmdStatus().Data, &status); err != nil || status.State != "Connecting" || status.Server != name || !status.KillSwitchActive || (protocol != "" && status.Protocol != protocol) {
+			t.Fatalf("expected protected %s %s, got %+v", name, protocol, status)
+		}
+	}
+	if r := call("connect", ipc.ConnectParams{Server: "DE#1"}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	want("DE#1", "")
+	if r := call("connect", ipc.ConnectParams{Server: "FR#2"}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	want("FR#2", "")
+	checkCancel := make(chan struct{})
+	d.mu.Lock()
+	cancel := d.attemptCancel
+	d.attemptCancel = func() { close(checkCancel); cancel() }
+	d.mu.Unlock()
+	if r := call("connect", ipc.ConnectParams{Server: "US#3"}); r.OK {
+		t.Fatal("target without an online endpoint accepted")
+	}
+	patch := ipc.SettingsUpdate{Scope: "preferences", Before: cfg, Values: *cfg}
+	// Pin the current file in this private mount namespace so atomic
+	// replacement fails after validation, without affecting reads.
+	path := config.ConfigFile()
+	if err := exec.Command("mount", "--bind", path, path).Run(); err != nil {
+		t.Fatal(err)
+	}
+	patch.Values.Connection.Protocol = "stealth"
+	failed := call("settings", patch)
+	if err := exec.Command("umount", path).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if failed.OK || failed.Saved {
+		t.Fatal("failed atomic save accepted")
+	}
+	patch.Values.Connection.Protocol = "invalid"
+	if r := call("settings", patch); r.OK {
+		t.Fatal("invalid protocol accepted")
+	}
+	patch.Values.Connection.Protocol = cfg.Connection.Protocol
+	patch.Values.Features.PortForwarding = true
+	if r := call("settings", patch); r.OK {
+		t.Fatal("invalid forwarding accepted")
+	}
+	patch.Values.Features = cfg.Features
+	patch.Values.UI.Language = "fr"
+	patch.Values.Connection.AutoConnect = !cfg.Connection.AutoConnect
+	patch.Values.Connection.Reconnect = !cfg.Connection.Reconnect
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	filters := ipc.SettingsUpdate{Scope: "filters"}
+	filters.Values.Server.FilterTor = true
+	if r := call("settings", filters); !r.OK {
+		t.Fatal(r.Error)
+	}
+	if r := call("reload-settings", nil); !r.OK {
+		t.Fatal(r.Error)
+	}
+	for _, name := range []string{"fr#2", "FR#2"} {
+		if r := call("settings", ipc.SettingsUpdate{Scope: "favorite-add", Favorite: name}); !r.OK {
+			t.Fatal(r.Error)
+		}
+	}
+	if r := call("settings", ipc.SettingsUpdate{Scope: "favorite-add", Favorite: "unknown"}); r.OK {
+		t.Fatal("unknown favorite accepted")
+	}
+	stored, err := config.Load()
+	if err != nil || len(stored.Server.Favorites) != 1 || stored.Server.Favorites[0] != "FR#2" {
+		t.Fatal("favorite not persisted")
+	}
+	d.doAutoConnect()
+	select {
+	case <-checkCancel:
+		t.Fatal("safe or rejected changes interrupted the attempt")
+	default:
+	}
+	patch.Values.Connection.Protocol = "stealth"
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	select {
+	case <-checkCancel:
+	default:
+		t.Fatal("old attempt not cancelled")
+	}
+	want("FR#2", "stealth")
+	for _, name := range []string{"DE#1", "FR#2", "FR#2"} {
+		select {
+		case event := <-events:
+			var state ipc.StateChangedData
+			if err := json.Unmarshal(event.Data, &state); err != nil || state.State != "Connecting" || state.Server != name {
+				t.Fatalf("unexpected switch notification: %+v", state)
+			}
+		default:
+			t.Fatal("missing switch notification")
+		}
+	}
+	latest, err := config.Load()
+	if err != nil || !latest.Server.FilterTor || latest.UI.Language != "fr" || latest.Connection != patch.Values.Connection {
+		t.Fatalf("merged settings: %+v, %v", latest, err)
+	}
+	if r := call("connect", ipc.ConnectParams{Server: "DE#1", Protocol: "wireguard"}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	patch = ipc.SettingsUpdate{Scope: "preferences", Before: latest, Values: *latest}
+	patch.Values.Features.VPNAccelerator = !latest.Features.VPNAccelerator
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	want("DE#1", "wireguard")
+	patch.Values.Connection.StrictKillSwitch = true
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	want("DE#1", "wireguard")
+	patch.DisconnectAfterSave = true
+	patch.Values.Connection.Protocol = "smart"
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	var idle ipc.StatusData
+	if err := json.Unmarshal(d.cmdStatus().Data, &idle); err != nil || idle.State != "Disconnected" || !idle.KillSwitchActive {
+		t.Fatalf("save before logout restarted tunnel or lost strict filtering: %+v", idle)
+	}
+	if r := call("connect", ipc.ConnectParams{Server: "FR#2"}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	patch = ipc.SettingsUpdate{Scope: "preferences", Before: d.configSnapshot(), Values: *d.configSnapshot()}
+	patch.Values.Connection.StrictKillSwitch = false
+	if r := call("settings", patch); !r.OK {
+		t.Fatal(r.Error)
+	}
+	want("FR#2", "smart")
+	if r := call("disconnect", nil); !r.OK {
+		t.Fatal(r.Error)
+	}
+	if !vpn.KillSwitchTableAbsent() {
+		t.Fatal("explicit non-strict disconnect did not remove runtime policy")
+	}
+}
+
+// Build pvpnexctl alongside the daemon test binary inside the lab.
+func TestIsolatedCLI(t *testing.T) {
+	requireFirewallLab(t)
+	if os.Getenv("PVPNEX_TEST_CLI") != "1" {
+		t.Skip("requires matching CLI build")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(filepath.Dir(exe), "pvpnexctl")
+	if err := config.EnsureSystemDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ipc.SocketPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver 192.0.2.1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Server.LastServer = "FR#2"
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	client := api.NewClient(nil)
+	d := New(cfg, client, nil)
+	add := ipc.MarshalData(ipc.SettingsUpdate{Scope: "favorite-add", Favorite: "FR#2"})
+	if r := d.cmdSettings(add); r.OK || r.Error != "not authenticated" {
+		t.Fatal(r)
+	}
+	client.SetSession("fixture", "fixture", "")
+	if r := d.cmdSettings(add); r.OK || r.Error != "session verification pending, try again later" {
+		t.Fatal(r)
+	}
+	d.vpnInfo = &api.VPNInfoResponse{}
+	online := []api.PhysicalServer{{Status: 1, EntryIP: "192.0.2.2"}}
+	d.serverList = []api.LogicalServer{
+		{Name: "FR#1", ExitCountry: "FR", Status: 1, Score: 1, Servers: online},
+		{Name: "FR#2", ExitCountry: "FR", Status: 1, Score: 2, Servers: online},
+	}
+	if err := d.applyStandaloneKillSwitch(true); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", ipc.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopIsolatedDaemon(t, d)
+	defer listener.Close()
+	go func() {
+		for {
+			raw, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go d.handleClient(ipc.NewConn(raw))
+		}
+	}()
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(cli, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := run("favorites", "add", "fr#2"); got != "Favorite: FR#2" {
+		t.Fatal(got)
+	}
+	if run("favorites") != "FR#2" || !strings.Contains(run("servers"), "* FR#2") {
+		t.Fatal("missing favorite or marker")
+	}
+	for _, mode := range []string{"best", "off", "last-connected"} {
+		run("auto-connect", mode)
+		if run("auto-connect") != mode {
+			t.Fatal("mode", mode)
+		}
+	}
+	d.doAutoConnect()
+	check := func(name string) {
+		t.Helper()
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		if d.attemptServer == nil || d.attemptServer.Name != name {
+			t.Fatalf("expected target %s", name)
+		}
+	}
+	check("FR#2")
+	run("connect", "best")
+	check("FR#1")
+	run("favorites", "connect", "FR#2", "--yes")
+	check("FR#2")
+	run("favorite", "FR#2")
+	if run("favorites") != "" {
+		t.Fatal("toggle did not remove")
+	}
+	run("favorites", "toggle", "FR#2")
+	run("favorites", "remove", "FR#2")
+	run("connect", "last")
+	check("FR#2")
+	run("disconnect")
+	stored, err := config.Load()
+	if err != nil || len(stored.Server.Favorites) != 0 || stored.Connection.AutoConnectMode() != "last-connected" || stored.Server.LastServer != "FR#2" {
+		t.Fatal("unexpected persisted state")
+	}
+	if err := vpn.VerifyKillSwitch(); err != nil {
+		t.Fatal(err)
 	}
 }

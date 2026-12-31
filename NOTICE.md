@@ -7,16 +7,15 @@ contributors. Existing copyright and license notices remain in effect.
 This independently maintained edition has no affiliation with Proton or
 endorsement from the original project.
 
-**Modified release 1.0.0, 2026-12-29.**
+**Modified release 1.1.0, 2026-12-31.**
 This edition uses the standalone Go module `pvpnex`, separate system paths
 and an independent release history. Changes cover VPN connectivity, DNS,
 routing, firewall policy, boot recovery, local access, account management,
-the terminal interface and installation tools. This update also revises
-first-boot protection, retry handling, policy monitoring, settings
-synchronization and Go dependencies. It also guards daemon restarts
-during upgrades and retains active filtering if network restoration
-blocks removal. The server list supports 15-server jumps and the login
-screen highlights kill switch state and warnings. See the
+the terminal interface and installation tools. This update adds server
+favorites, localized server sorting, 20-server jumps, confirmation before switching an active
+tunnel, and a choice of startup targets in the TUI and CLI. It revises
+connection cancellation, DNS timeouts, retry handling, session expiry
+and settings synchronization. See the
 [release summary](README.md#release-changes) for an overview.
 
 The complete GNU General Public License version 3 is in [LICENSE](LICENSE).

@@ -20,6 +20,12 @@ import (
 // - The actual TCP+TLS connection is established on first Send/Receive
 // - TunSafe framing wraps WG packets in the TLS stream
 type TLSBind struct {
+	// Open and Close serialize the lifetime of a bind. Close must be able
+	// to cancel a dial or handshake while the worker holds mu.
+	lifecycle sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+
 	mu       sync.Mutex
 	tcpConn  *net.TCPConn
 	tlsConn  *tls.Conn
@@ -35,7 +41,10 @@ type TLSBind struct {
 
 // NewTLSBind creates a new TLS-based WireGuard bind.
 func NewTLSBind(serverIP string, port int, sni string) *TLSBind {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TLSBind{
+		ctx:        ctx,
+		cancel:     cancel,
 		serverAddr: fmt.Sprintf("%s:%d", serverIP, port),
 		sni:        sni,
 	}
@@ -43,18 +52,24 @@ func NewTLSBind(serverIP string, port int, sni string) *TLSBind {
 
 // Open puts the bind into listening state. Connection is established lazily.
 func (b *TLSBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.lifecycle.Lock()
+	defer b.lifecycle.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.closed || b.ctx == nil {
+		b.ctx, b.cancel = context.WithCancel(context.Background())
+	}
 	b.closed = false
-	return []conn.ReceiveFunc{b.makeReceiveFunc()}, port, nil
+	return []conn.ReceiveFunc{b.makeReceiveFunc(b.ctx)}, port, nil
 }
 
-// getConn returns the active TLS connection, establishing it if needed.
-func (b *TLSBind) frames() (*FrameReader, *FrameWriter, *TLSEndpoint, error) {
+// frames returns a consistent set of framing objects for one TLS stream.
+func (b *TLSBind) frames(ctx context.Context) (*FrameReader, *FrameWriter, *TLSEndpoint, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	// A receiver returned by a previous Open must never use a new stream.
+	if b.closed || ctx.Err() != nil {
 		return nil, nil, nil, net.ErrClosed
 	}
 	_, err := b.getConnLocked()
@@ -100,7 +115,7 @@ func (b *TLSBind) dialTCP() error {
 		},
 	}
 
-	netConn, err := dialer.DialContext(context.Background(), "tcp", b.serverAddr)
+	netConn, err := dialer.DialContext(b.ctx, "tcp", b.serverAddr)
 	if err != nil {
 		return fmt.Errorf("TCP dial %s: %w", b.serverAddr, err)
 	}
@@ -121,17 +136,19 @@ func (b *TLSBind) upgradeTLS() error {
 
 	tlsConn := tls.Client(b.tcpConn, tlsConf)
 	tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
-	err := tlsConn.Handshake()
+	err := tlsConn.HandshakeContext(b.ctx)
 	tlsConn.SetDeadline(time.Time{}) // clear deadline
-
-	// Small delay after handshake (matches Proton's implementation)
-	time.Sleep(100 * time.Millisecond)
-
 	if err != nil {
 		tlsConn.Close()
 		return fmt.Errorf("TLS handshake %s: %w", b.serverAddr, err)
 	}
 
+	// Match the post-handshake delay without delaying shutdown.
+	select {
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+	}
 	b.tlsConn = tlsConn
 	b.writer = NewFrameWriter(tlsConn)
 	b.reader = NewFrameReader(tlsConn)
@@ -142,10 +159,10 @@ func (b *TLSBind) upgradeTLS() error {
 	return nil
 }
 
-func (b *TLSBind) makeReceiveFunc() conn.ReceiveFunc {
+func (b *TLSBind) makeReceiveFunc(ctx context.Context) conn.ReceiveFunc {
 	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		for {
-			reader, _, endpoint, err := b.frames()
+			reader, _, endpoint, err := b.frames(ctx)
 			if err == net.ErrClosed {
 				return 0, err
 			}
@@ -163,13 +180,22 @@ func (b *TLSBind) makeReceiveFunc() conn.ReceiveFunc {
 				b.mu.Unlock()
 			}
 			// Keep WireGuard's receiver alive across transport errors.
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return 0, net.ErrClosed
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 }
 
 // Close tears down the TLS and TCP connections.
 func (b *TLSBind) Close() error {
+	b.lifecycle.Lock()
+	defer b.lifecycle.Unlock()
+	if b.cancel != nil {
+		b.cancel()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -202,7 +228,7 @@ func (b *TLSBind) SetMark(mark uint32) error {
 
 // Send writes WireGuard packets via TunSafe framing over the TLS connection.
 func (b *TLSBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	_, writer, _, err := b.frames()
+	_, writer, _, err := b.frames(context.Background())
 	if err != nil {
 		return err
 	}

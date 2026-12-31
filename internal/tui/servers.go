@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"pvpnex/internal/api"
@@ -12,11 +14,13 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 const (
 	sidebarWidth = 24
-	serverJump   = 15
+	serverJump   = 20
 )
 
 const (
@@ -34,10 +38,27 @@ const (
 	modeServers
 )
 
+type serverSort uint8
+
+const (
+	sortLoad serverSort = iota
+	sortName
+	sortBest
+)
+
 type ServersModel struct {
+	sortBy        serverSort
+	descending    bool
 	baseGrid      []gridEntry
 	baseList      []api.LogicalServer
 	filterErr     error
+	favoriteErr   error
+	favorites     []string
+	favoritesOnly bool
+	browseCountry string
+	browseIndex   int
+	browseName    string
+	switchTarget  *api.LogicalServer
 	width, height int
 
 	vpnInfo    *api.VPNInfoResponse
@@ -75,6 +96,7 @@ type ServersModel struct {
 }
 
 type gridEntry struct {
+	minLoad int
 	country string
 	server  api.LogicalServer
 	count   int
@@ -95,10 +117,10 @@ func NewServersModel(vpnInfo *api.VPNInfoResponse) ServersModel {
 }
 
 // InputFocused reports whether the server search box has focus. While it
-// does, the global 1/2/3 tab shortcuts in app.go must not consume key
+// does, the global 1/2/3/4 tab shortcuts in app.go must not consume key
 // presses, or a digit typed into a server name (DE#3, US-NY#12) switches
 // tab instead. Same bug as issue #3, same fix.
-func (m ServersModel) InputFocused() bool { return m.searching }
+func (m ServersModel) InputFocused() bool { return m.searching || m.switchTarget != nil }
 
 func (m *ServersModel) SetSize(w, h int) {
 	m.width = w
@@ -107,20 +129,38 @@ func (m *ServersModel) SetSize(w, h int) {
 }
 
 func (m *ServersModel) SetServers(servers []api.LogicalServer) {
+	m.switchTarget = nil
 	m.err = nil
+	var selected string
+	if m.mode == modeServers && m.serverIdx < len(m.filtered) {
+		selected = m.filtered[m.serverIdx].Name
+	}
 	m.allServers = servers
 	m.loading = false
 	m.rebuildGrid()
 	m.refilterList()
-	if m.searching {
+	if m.searching && m.mode == modeGrid {
 		m.applySearch()
+	}
+	if selected != "" {
+		m.selectName(selected, 0)
 	}
 }
 
 func (m *ServersModel) SetError(err error) { m.err = err; m.loading = false }
 
-func (m *ServersModel) SetVPNState(state string)       { m.vpnState = state }
-func (m *ServersModel) SetConnectedServer(name string) { m.connectedServer = name }
+func (m *ServersModel) SetVPNState(state string) {
+	if state != m.vpnState {
+		m.switchTarget = nil
+	}
+	m.vpnState = state
+}
+func (m *ServersModel) SetConnectedServer(name string) {
+	if name != m.connectedServer {
+		m.switchTarget = nil
+	}
+	m.connectedServer = name
+}
 
 func (m *ServersModel) LoadFilters(cfg *config.Config) {
 	if cfg == nil {
@@ -132,6 +172,7 @@ func (m *ServersModel) LoadFilters(cfg *config.Config) {
 	m.requireP2P = cfg.Features.PortForwarding
 	m.filterP2P = cfg.Server.FilterP2P
 	m.lastCountry = cfg.Server.LastCountry
+	m.favorites = cfg.Server.Favorites
 }
 
 func (m *ServersModel) SaveFilters(cfg *config.Config) {
@@ -165,45 +206,109 @@ func (m *ServersModel) rebuildGrid() {
 	filter := m.buildFilter()
 	accessible := api.FilterServers(m.allServers, filter, m.userTier())
 
-	type countryInfo struct {
-		best  api.LogicalServer
-		count int
-	}
-	countries := make(map[string]*countryInfo)
-	var order []string
-
+	// FilterServers is already in Best order. Keep the first server in
+	// each country as its quick-connect target, independent of display order.
+	index := make(map[string]int)
+	m.baseGrid = nil
 	for _, s := range accessible {
-		ci, ok := countries[s.ExitCountry]
+		i, ok := index[s.ExitCountry]
 		if !ok {
-			ci = &countryInfo{best: s}
-			countries[s.ExitCountry] = ci
-			order = append(order, s.ExitCountry)
+			i = len(m.baseGrid)
+			index[s.ExitCountry] = i
+			m.baseGrid = append(m.baseGrid, gridEntry{country: s.ExitCountry, server: s, minLoad: s.Load})
 		}
-		ci.count++
-		if s.Load < ci.best.Load {
-			ci.best = s
-		}
+		entry := &m.baseGrid[i]
+		entry.count++
+		entry.minLoad = min(entry.minLoad, s.Load)
 	}
 
-	m.grid = make([]gridEntry, 0, len(order))
-	for _, c := range order {
-		ci := countries[c]
-		m.grid = append(m.grid, gridEntry{
-			country: c,
-			server:  ci.best,
-			count:   ci.count,
-		})
-	}
-
-	m.baseGrid = m.grid
+	m.grid = slices.Clone(m.baseGrid)
+	m.sortGrid()
 	if m.gridCursor >= len(m.grid) {
 		m.gridCursor = 0
 	}
 	m.gridCols = m.calcCols()
 }
 
+// Best always follows the provider score, with load breaking ties.
+// Reversing the display never changes the target of q or Q.
+func compareBest(a, b *api.LogicalServer) int {
+	return cmp.Or(cmp.Compare(a.Score, b.Score), cmp.Compare(a.Load, b.Load))
+}
+
+func (m *ServersModel) displayOrder(order int) int {
+	if m.descending {
+		return -order
+	}
+	return order
+}
+
+func (m *ServersModel) sortGrid() {
+	// Keep collation local to this sort. Language changes take effect
+	// without sharing the collator's scratch space across models.
+	order := collate.New(language.Make(i18n.Current()), collate.IgnoreCase)
+	names := make(map[string]string, len(m.grid))
+	for _, entry := range m.grid {
+		names[entry.country] = countryName(entry.country)
+	}
+	slices.SortStableFunc(m.grid, func(a, b gridEntry) int {
+		if m.sortBy == sortBest {
+			return compareBest(&a.server, &b.server)
+		}
+		if m.sortBy == sortLoad && a.minLoad != b.minLoad {
+			return m.displayOrder(cmp.Compare(a.minLoad, b.minLoad))
+		}
+		return m.displayOrder(cmp.Or(order.CompareString(names[a.country], names[b.country]), strings.Compare(a.country, b.country)))
+	})
+}
+
+func (m *ServersModel) sortList() {
+	slices.SortStableFunc(m.filtered, func(a, b api.LogicalServer) int {
+		if m.sortBy == sortBest {
+			return compareBest(&a, &b)
+		}
+		if m.sortBy == sortLoad && a.Load != b.Load {
+			return m.displayOrder(cmp.Compare(a.Load, b.Load))
+		}
+		return m.displayOrder(strings.Compare(strings.ToUpper(a.Name), strings.ToUpper(b.Name)))
+	})
+}
+
+func (m *ServersModel) selectName(name string, fallback int) {
+	idx := slices.IndexFunc(m.filtered, func(s api.LogicalServer) bool { return s.Name == name })
+	if idx < 0 {
+		idx = fallback
+	}
+	m.moveServer(idx - m.serverIdx)
+}
+
+func (m *ServersModel) changeSort(reverse bool) {
+	if reverse {
+		if m.sortBy == sortBest {
+			return
+		}
+		m.descending = !m.descending
+	} else {
+		m.sortBy = (m.sortBy + 1) % (sortBest + 1)
+	}
+	// Keep the highlighted country and server visible after reordering.
+	if m.gridCursor < len(m.grid) {
+		country := m.grid[m.gridCursor].country
+		m.grid = slices.Clone(m.grid)
+		m.sortGrid()
+		m.gridCursor = slices.IndexFunc(m.grid, func(g gridEntry) bool { return g.country == country })
+		m.ensureVisible()
+	}
+	if m.mode == modeServers && m.serverIdx < len(m.filtered) {
+		name := m.filtered[m.serverIdx].Name
+		m.filtered = slices.Clone(m.filtered)
+		m.sortList()
+		m.selectName(name, m.serverIdx)
+	}
+}
+
 func (m *ServersModel) calcCols() int {
-	gridW := m.width - sidebarWidth - 2
+	gridW := m.width - sidebarWidth - 2 // sidebar border and left grid padding
 	if gridW < cardOuterW {
 		return 1
 	}
@@ -231,35 +336,87 @@ func (m *ServersModel) visibleListRows() int {
 	return h
 }
 
-// quickConnectServer finds best server for last country + filters.
-// When connected, excludes the current server so "change server" picks a different one.
+func (m *ServersModel) favorite(name string) bool {
+	return (config.ServerConfig{Favorites: m.favorites}).IsFavorite(name)
+}
+
+func (m *ServersModel) showFavorites(only bool) {
+	if only == m.favoritesOnly {
+		return
+	}
+	m.switchTarget = nil
+	m.favoritesOnly = only
+	m.search.SetValue("")
+	m.searching = false
+	if only {
+		m.browseCountry, m.browseIndex, m.browseName = "", 0, ""
+		if m.mode == modeServers {
+			m.browseCountry, m.browseIndex = m.listCountry, m.serverIdx
+			if m.serverIdx < len(m.filtered) {
+				m.browseName = m.filtered[m.serverIdx].Name
+			}
+		}
+		m.listCountry = ""
+		m.mode = modeServers
+		m.refilterList()
+	} else {
+		m.mode = modeGrid
+		m.rebuildGrid()
+		if m.browseCountry != "" {
+			m.mode = modeServers
+			m.filterByCountry(m.browseCountry)
+			m.selectName(m.browseName, m.browseIndex)
+		}
+	}
+}
+
+func (m ServersModel) requestConnection(server api.LogicalServer) (ServersModel, tea.Cmd) {
+	if m.vpnState == "connected" {
+		if strings.EqualFold(m.connectedServer, server.Name) {
+			return m, nil
+		}
+		m.switchTarget = &server
+		return m, nil
+	}
+	m.lastCountry = server.ExitCountry
+	return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+}
+
 func (m *ServersModel) quickConnectServer() *api.LogicalServer {
 	filter := m.buildFilter()
-	if m.lastCountry != "" {
-		filter.Country = m.lastCountry
-	}
-	if m.vpnState == "connected" && m.connectedServer != "" {
+	if m.vpnState == "connected" {
 		filter.ExcludeName = m.connectedServer
 	}
-	server := api.FindFastestServer(m.allServers, filter, m.userTier())
-	if server == nil && m.lastCountry != "" {
-		filter.Country = ""
-		server = api.FindFastestServer(m.allServers, filter, m.userTier())
+	if m.favoritesOnly {
+		return api.FindFastestServer(m.filtered, filter, m.userTier())
 	}
-	return server
+	filter.Country = m.lastCountry
+	return api.FindQuickServer(m.allServers, filter, m.userTier())
 }
 
 func (m *ServersModel) filterByCountry(country string) {
 	f := m.buildFilter()
 	f.Country = country
-	m.filtered = api.FilterServers(m.allServers, f, m.userTier())
-	m.baseList = m.filtered
+	m.baseList = api.FilterServers(m.allServers, f, m.userTier())
 	m.listCountry = country
-	m.serverIdx = 0
-	m.listScrollY = 0
+	m.searchList(strings.ToLower(m.search.Value()))
 }
 
 func (m *ServersModel) refilterList() {
+	if m.favoritesOnly {
+		m.baseList = nil
+		names := make(map[string]bool, len(m.favorites))
+		for _, name := range m.favorites {
+			names[strings.ToUpper(name)] = true
+		}
+		for _, s := range api.FilterServers(m.allServers, m.buildFilter(), m.userTier()) {
+			if names[strings.ToUpper(s.Name)] {
+				m.baseList = append(m.baseList, s)
+			}
+		}
+		m.applySearch()
+		return
+	}
 	if m.listCountry != "" {
 		m.filterByCountry(m.listCountry)
 	}
@@ -270,6 +427,17 @@ func (m *ServersModel) refilterList() {
 func (m ServersModel) Update(msg tea.Msg, cfg *config.Config) (ServersModel, tea.Cmd) {
 	var cmd tea.Cmd
 
+	if m.switchTarget != nil {
+		if key, ok := msg.(tea.KeyMsg); ok {
+			target := m.switchTarget
+			m.switchTarget = nil
+			if key.String() == "y" && !key.Paste && m.vpnState == "connected" {
+				m.lastCountry = target.ExitCountry
+				return m, func() tea.Msg { return ConnectRequestMsg{Server: target} }
+			}
+		}
+		return m, nil
+	}
 	if m.searching {
 		switch msg := msg.(type) {
 		case tea.KeyMsg:
@@ -278,7 +446,7 @@ func (m ServersModel) Update(msg tea.Msg, cfg *config.Config) (ServersModel, tea
 				m.searching = false
 				m.search.Blur()
 				m.search.SetValue("")
-				if m.mode == modeServers && m.listCountry != "" {
+				if m.mode == modeServers && (m.listCountry != "" || m.favoritesOnly) {
 					m.refilterList()
 				} else {
 					m.rebuildGrid()
@@ -303,6 +471,16 @@ func (m ServersModel) Update(msg tea.Msg, cfg *config.Config) (ServersModel, tea
 	case tea.WindowSizeMsg:
 		m.gridCols = m.calcCols()
 	case tea.KeyMsg:
+		if !msg.Paste {
+			switch msg.String() {
+			case "n", "N":
+				m.changeSort(false)
+				return m, nil
+			case "r", "R":
+				m.changeSort(true)
+				return m, nil
+			}
+		}
 		if m.mode == modeServers {
 			return m.updateServerList(msg, cfg)
 		}
@@ -363,21 +541,27 @@ func (m ServersModel) updateGrid(msg tea.KeyMsg, cfg *config.Config) (ServersMod
 	case "enter":
 		if len(m.grid) > 0 && m.gridCursor < len(m.grid) {
 			country := m.grid[m.gridCursor].country
+			m.search.SetValue("")
 			m.filterByCountry(country)
 			m.mode = modeServers
 		}
 	case "q":
 		if len(m.grid) > 0 && m.gridCursor < len(m.grid) {
 			entry := m.grid[m.gridCursor]
-			m.lastCountry = entry.country
-			server := entry.server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+			if m.vpnState == "connected" && entry.server.Name == m.connectedServer {
+				filter := m.buildFilter()
+				filter.Country, filter.ExcludeName = entry.country, m.connectedServer
+				if server := api.FindFastestServer(m.allServers, filter, m.userTier()); server != nil {
+					return m.requestConnection(*server)
+				}
+				return m, nil
+			}
+			return m.requestConnection(entry.server)
 		}
 	case "Q":
 		server := m.quickConnectServer()
 		if server != nil {
-			s := *server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s} }
+			return m.requestConnection(*server)
 		}
 	}
 	return m, nil
@@ -386,7 +570,20 @@ func (m ServersModel) updateGrid(msg tea.KeyMsg, cfg *config.Config) (ServersMod
 func (m ServersModel) updateServerList(msg tea.KeyMsg, cfg *config.Config) (ServersModel, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "backspace":
+		if m.favoritesOnly {
+			return m, nil
+		}
 		m.mode = modeGrid
+		m.search.SetValue("")
+		m.applySearch()
+		for i, entry := range m.grid {
+			if entry.country == m.listCountry {
+				m.gridCursor = i
+				m.ensureVisible()
+				break
+			}
+		}
+		m.listCountry = ""
 		return m, nil
 	case "/":
 		m.searching = true
@@ -426,21 +623,20 @@ func (m ServersModel) updateServerList(msg tea.KeyMsg, cfg *config.Config) (Serv
 		m.moveServer(serverJump)
 	case "enter":
 		if len(m.filtered) > 0 && m.serverIdx < len(m.filtered) {
-			server := m.filtered[m.serverIdx]
-			m.lastCountry = server.ExitCountry
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+			return m.requestConnection(m.filtered[m.serverIdx])
 		}
 	case "q":
-		if len(m.filtered) > 0 {
-			server := m.filtered[0]
-			m.lastCountry = server.ExitCountry
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+		filter := m.buildFilter()
+		if m.vpnState == "connected" {
+			filter.ExcludeName = m.connectedServer
+		}
+		if server := api.FindFastestServer(m.filtered, filter, m.userTier()); server != nil {
+			return m.requestConnection(*server)
 		}
 	case "Q":
 		server := m.quickConnectServer()
 		if server != nil {
-			s := *server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s} }
+			return m.requestConnection(*server)
 		}
 	}
 	return m, nil
@@ -478,30 +674,27 @@ func (m *ServersModel) moveServer(delta int) {
 	}
 }
 
+func (m *ServersModel) searchList(query string) {
+	m.filtered = make([]api.LogicalServer, 0, len(m.baseList))
+	for _, s := range m.baseList {
+		if query == "" || strings.Contains(strings.ToLower(s.Name), query) || strings.Contains(strings.ToLower(s.City), query) {
+			m.filtered = append(m.filtered, s)
+		}
+	}
+	m.sortList()
+	m.serverIdx, m.listScrollY = 0, 0
+}
+
 func (m *ServersModel) applySearch() {
 	query := strings.ToLower(m.search.Value())
-
-	if m.mode == modeServers && m.listCountry != "" {
-		// Step 2: search within the drilled-into country's server list
-		all := m.baseList
-		if query == "" {
-			m.filtered = all
-		} else {
-			m.filtered = nil
-			for _, s := range all {
-				if strings.Contains(strings.ToLower(s.Name), query) ||
-					strings.Contains(strings.ToLower(s.City), query) {
-					m.filtered = append(m.filtered, s)
-				}
-			}
-		}
-		m.serverIdx = 0
-		m.listScrollY = 0
+	if m.mode == modeServers && (m.listCountry != "" || m.favoritesOnly) {
+		m.searchList(query)
 		return
 	}
 
-	// Step 1: search filters country cards in the grid
-	m.grid = m.baseGrid
+	// Search country cards in the grid.
+	m.grid = slices.Clone(m.baseGrid)
+	m.sortGrid()
 	m.gridCursor, m.gridScrollY = 0, 0
 	if query == "" {
 		return
@@ -534,6 +727,10 @@ func (m ServersModel) View() string {
 			StyleError.Render(i18n.T("servers.error", m.err)))
 	}
 
+	if m.switchTarget != nil {
+		prompt := i18n.T("servers.confirm_switch", m.connectedServer, m.switchTarget.Name)
+		return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, StyleBox.Width(max(12, min(m.width-6, 60))).Render(StyleWarning.Render(prompt)))
+	}
 	sidebar := m.viewSidebar()
 	var main string
 	if m.mode == modeServers {
@@ -542,10 +739,28 @@ func (m ServersModel) View() string {
 		main = m.viewGrid()
 	}
 
+	if m.favoriteErr != nil {
+		main = lipgloss.JoinVertical(lipgloss.Left, StyleError.Render(i18n.T("servers.error", m.favoriteErr)), main)
+	}
 	if m.filterErr != nil {
 		main = lipgloss.JoinVertical(lipgloss.Left, StyleError.Render(i18n.T("servers.error", m.filterErr)), main)
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, sidebar, main)
+}
+
+func (m ServersModel) sortHint() string {
+	if m.sortBy == sortBest {
+		return " n " + i18n.T("servers.nav_sort_best")
+	}
+	label := i18n.T("servers.nav_sort_load")
+	if m.sortBy == sortName {
+		label = i18n.T("servers.nav_sort_name")
+	}
+	direction := "↑"
+	if m.descending {
+		direction = "↓"
+	}
+	return fmt.Sprintf(" n %s %s r %s", label, direction, i18n.T("servers.nav_reverse"))
 }
 
 func (m ServersModel) viewSidebar() string {
@@ -644,8 +859,10 @@ func (m ServersModel) viewSidebar() string {
 		navLines = append(navLines, navLine("←/→", "servers.nav_jump", serverJump))
 		navLines = append(navLines, navLine("enter", "servers.nav_connect"))
 		navLines = append(navLines, navLine("q", "servers.nav_best"))
+		navLines = append(navLines, navLine("f", "servers.nav_favorite"))
 		navLines = append(navLines, navLine("esc", "servers.nav_back"))
 	}
+	navLines = append(navLines, StyleDim.Render(m.sortHint()))
 	navLines = append(navLines, navLine("/", "servers.nav_search"))
 	navSection := lipgloss.JoinVertical(lipgloss.Left, navLines...)
 
@@ -653,14 +870,21 @@ func (m ServersModel) viewSidebar() string {
 	if lastLine != "" {
 		parts = append(parts, lastLine)
 	}
-	parts = append(parts, "", searchBox, "", filterSection, "", navSection)
+	// Keep the entire shortcut list visible in a 24-row terminal.
+	padding := 1
+	if m.height < 26 {
+		padding = 0
+		parts = append(parts, searchBox, filterSection, navSection)
+	} else {
+		parts = append(parts, "", searchBox, "", filterSection, "", navSection)
+	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
 	return lipgloss.NewStyle().
 		Width(sidebarWidth).
 		Height(m.height-1).
-		Padding(1, 1).
+		Padding(padding, 1).
 		BorderRight(true).
 		BorderStyle(lipgloss.NormalBorder()).
 		BorderForeground(ColorBorder).
@@ -715,24 +939,29 @@ func (m ServersModel) viewGrid() string {
 	}
 
 	return lipgloss.NewStyle().
-		Padding(0, 1).
+		PaddingLeft(1).
 		Render(lipgloss.JoinVertical(lipgloss.Left, info+scrollHint, grid))
 }
 
 func (m ServersModel) viewServerList() string {
 	if len(m.filtered) == 0 {
 		title := " " + i18n.T("servers.none_found")
-		if m.listCountry != "" {
+		if m.favoritesOnly && len(m.favorites) == 0 {
+			title = " " + i18n.T("servers.empty_favorites")
+		} else if m.listCountry != "" {
 			flag := countryFlag(m.listCountry)
 			title = " " + i18n.T("servers.none_in_country", flag, m.listCountry)
 		}
-		return lipgloss.NewStyle().Padding(1, 2).Render(StyleDim.Render(title))
+		return lipgloss.NewStyle().Width(max(12, m.width-sidebarWidth-1)).Padding(1, 2).Render(StyleDim.Render(title))
 	}
 
 	country := m.filtered[0].ExitCountry
 	flag := countryFlag(country)
 	title := StyleTitle.Render(" " + i18n.Plural("servers.list_title", len(m.filtered), flag, country))
 
+	if m.favoritesOnly {
+		title = StyleTitle.Render(" " + i18n.T("nav.favorites"))
+	}
 	visH := m.visibleListRows()
 	start := m.listScrollY
 	end := start + visH
@@ -786,10 +1015,14 @@ func (m ServersModel) renderServerRow(s *api.LogicalServer, selected bool) strin
 	}
 
 	line := fmt.Sprintf(" %-14s %s%s%s", s.Name, loadStr, city, featureStr)
-	if selected {
-		return StyleSelected.Render("> " + line)
+	mark := " "
+	if m.favorite(s.Name) {
+		mark = "*"
 	}
-	return StyleNormal.Render("  " + line)
+	if selected {
+		return StyleSelected.Render(mark + ">" + line)
+	}
+	return StyleNormal.Render(mark + " " + line)
 }
 
 // --- Card rendering ---

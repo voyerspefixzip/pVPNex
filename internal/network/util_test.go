@@ -6,12 +6,16 @@ package network
 // ENOENT, which propagated up through SetDNS and aborted the connect.
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 func TestWriteFileAtomic_CreatesMissingParent(t *testing.T) {
@@ -91,5 +95,22 @@ func TestWriteFileAtomic_UnwritableParent(t *testing.T) {
 	err := writeFileAtomic(filepath.Join(locked, "sub", "pvpnex-dns.conf"), []byte("x"), 0644)
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("error = %v, want a permission error", err)
+	}
+}
+
+type deadlineProbe struct {
+	dbus.BusObject
+	deadline time.Time
+}
+
+func (p *deadlineProbe) CallWithContext(ctx context.Context, method string, flags dbus.Flags, args ...any) *dbus.Call {
+	p.deadline, _ = ctx.Deadline()
+	return &dbus.Call{Err: context.DeadlineExceeded}
+}
+func TestDNSManagerDeadline(t *testing.T) {
+	p := new(deadlineProbe)
+	err := busCall(p, "org.freedesktop.DBus.ListNames").Err
+	if !errors.Is(err, context.DeadlineExceeded) || p.deadline.IsZero() || time.Until(p.deadline) > busTimeout {
+		t.Fatal("DNS manager deadline or error lost")
 	}
 }

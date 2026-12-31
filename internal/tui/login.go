@@ -111,6 +111,9 @@ func (m *LoginModel) syncFirewall(s *ipc.StatusData) {
 		m.ksLabel = StyleWarning.Render(i18n.T("login.ks_check"))
 	case s.KillSwitchActive:
 		m.ksLabel = StyleSuccess.Render(i18n.T("login.ks_disable"))
+		if s.SessionNotice == "revoked" || m.cleanupPending {
+			m.ksWarning = i18n.T("login.ks_retained")
+		}
 	default:
 		m.ksLabel = StyleError.Render(i18n.T("login.ks_enable"))
 	}

@@ -15,10 +15,14 @@ import (
 // ResolveAPIHosts refreshes the API address only over the authenticated
 // tunnel. Binding the socket prevents a route fallback during teardown.
 func ResolveAPIHosts(baseURL string) ([]net.IP, error) {
+	return resolveAPIHosts(context.Background(), baseURL)
+}
+
+func resolveAPIHosts(parent context.Context, baseURL string) ([]net.IP, error) {
 	if baseURL != api.DefaultBaseURL {
 		return nil, fmt.Errorf("unexpected API origin")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	dialer := net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
 		var bindErr error

@@ -144,7 +144,7 @@ func TestNetNSDeletedWireGuard(t *testing.T) {
 	// The retry loop observes cancellation only after teardown succeeds.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c.doReconnect(ctx)
+	c.doReconnect(ctx, false)
 	if c.State() != StateReconnecting || c.wg != nil {
 		t.Fatal("missing link prevented entry into retry loop")
 	}
@@ -161,6 +161,55 @@ func TestDNSBeforeLAN(t *testing.T) {
 					t.Fatal(rule, chain)
 				}
 			}
+		}
+	}
+}
+
+func TestNetNSDisableRetryDuringRouteWait(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("PVPNEX_NETNS_TEST") != "1" || hasDefaultRoute() {
+		t.Skip("isolated netns without a default route required")
+	}
+	for _, renewal := range []bool{false, true} {
+		c := NewConnection(nil, nil)
+		c.lastServer = &api.LogicalServer{Name: "test"}
+		c.info.State = StateReconnecting
+		c.EnableReconnect(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.doReconnect(ctx, renewal)
+		}()
+		for {
+			c.mu.RLock()
+			waiting := c.retryCancel != nil
+			c.mu.RUnlock()
+			if waiting {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal("retry never started")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Simulate a rapid disable/enable before the worker can take mu.
+		c.mu.Lock()
+		c.retryCancel()
+		c.mu.Unlock()
+		select {
+		case <-done:
+			t.Fatal("retry stopped despite enabled preference")
+		case <-time.After(20 * time.Millisecond):
+		}
+		c.EnableReconnect(false)
+		select {
+		case <-done:
+			if c.State() != StateError || ctx.Err() != nil {
+				t.Fatal("retry did not stop independently of the monitor")
+			}
+		case <-ctx.Done():
+			t.Fatal("disabling retry did not interrupt the route wait")
 		}
 	}
 }

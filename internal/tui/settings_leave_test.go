@@ -85,7 +85,7 @@ func TestLeavingDirtySettingsPromptsAndDiscardsByDefault(t *testing.T) {
 	}
 
 	// Returning to Settings starts from the restored snapshot.
-	app, _ = updateSettingsTestApp(t, app, runeKey('3'))
+	app, _ = updateSettingsTestApp(t, app, runeKey('4'))
 	if app.view != ViewSettings || preferencesDirty(cfg, app.settings.baseline) {
 		t.Fatal("Settings did not reopen cleanly after discard")
 	}
@@ -294,6 +294,29 @@ func TestBackgroundEventPreservesSettingsDraft(t *testing.T) {
 			if a.view != ViewServers {
 				t.Fatal("lost destination")
 			}
+		}
+	}
+}
+
+func TestProtocolSaveWithKillSwitchOffRequiresConfirmation(t *testing.T) {
+	for _, leave := range []bool{false, true} {
+		cfg := config.DefaultConfig()
+		cfg.Connection.KillSwitch = false
+		app := settingsLeaveTestApp(cfg)
+		app.daemonMode = true
+		app.daemonClient = &ipc.Client{}
+		app.settings.cursor = settingsRowIndex(t, "protocol")
+		app, _ = updateSettingsTestApp(t, app, tea.KeyMsg{Type: tea.KeyRight})
+		if leave {
+			app, _ = updateSettingsTestApp(t, app, runeKey('2'))
+		}
+		app, _ = updateSettingsTestApp(t, app, runeKey('s'))
+		if app.settings.confirm != "save_features" || app.settings.busy {
+			t.Fatalf("leave=%t: missing reconnect warning", leave)
+		}
+		app, _ = updateSettingsTestApp(t, app, runeKey('y'))
+		if !app.settings.busy {
+			t.Fatalf("leave=%t: confirmed save did not start", leave)
 		}
 	}
 }

@@ -1,6 +1,6 @@
 # Building and installing pVPNex
 
-**1.0.0** · [Build](#build-from-source) · [Native packages](#native-packages) ·
+**1.1.0** · [Build](#build-from-source) · [Native packages](#native-packages) ·
 [Local archive](#deploy-a-local-tar-archive) · [Upgrade](#service-upgrade) ·
 [Uninstall](#uninstall) · [Recover network access](#offline-recovery)
 
@@ -66,7 +66,7 @@ make build
 `make verify` checks the module cache and dependency files, runs vet, and
 runs normal and race tests. Privileged networking tests are opt-in and
 require disposable, isolated environments. Leave their flags unset on
-the host. The three binaries should each report `1.0.0` from
+the host. The three binaries should each report `1.1.0` from
 [VERSION](../VERSION). Building them does not start a service.
 
 ### Build installation packages
@@ -160,13 +160,13 @@ For signed releases, verify the key fingerprint independently and follow
 VERIFY.txt before extracting or installing anything. Unsigned development
 candidates are for isolated testing only. Check SHA256SUMS against a
 trusted local copy.
-The Debian distribution filename is pvpnex-local_1.0.0_amd64.deb and the RPM
-distribution filename is pvpnex-local-1.0.0.x86_64.rpm. Substitute these names
+The Debian distribution filename is pvpnex-local_1.1.0_amd64.deb and the RPM
+distribution filename is pvpnex-local-1.1.0.x86_64.rpm. Substitute these names
 for the local build filenames below. Import the verified RPM signing key
 before installing a signed RPM. Do not bypass signature verification.
 
-The executables report `1.0.0`. The native package version is
-`1.0.0-1`.
+The executables report `1.1.0`. The native package version is
+`1.1.0-1`.
 
 From the directory containing the verified package (`release/` after a local
 build), run **one** matching command. Your package manager may need access
@@ -174,12 +174,12 @@ to repositories for dependencies.
 
 ~~~sh
 # Debian or Ubuntu
-sudo apt install ./pvpnex-local_1.0.0-1_amd64.deb
+sudo apt install ./pvpnex-local_1.1.0-1_amd64.deb
 ~~~
 
 ~~~sh
 # openSUSE Tumbleweed, only for an independently verified local RPM
-sudo zypper install ./pvpnex-local-1.0.0-1.x86_64.rpm
+sudo zypper install ./pvpnex-local-1.1.0-1.x86_64.rpm
 ~~~
 
 Fresh packages enable both units and start the daemon on a live system

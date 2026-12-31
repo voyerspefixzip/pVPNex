@@ -43,7 +43,7 @@ func TestSessionTransitions(t *testing.T) {
 		t.Fatal("verified session")
 	}
 	old := a.watchID
-	m, _ := a.Update(runeKey('3'))
+	m, _ := a.Update(runeKey('4'))
 	a = m.(App)
 	if !a.settings.accountVerified {
 		t.Fatal("verified session without stored email")

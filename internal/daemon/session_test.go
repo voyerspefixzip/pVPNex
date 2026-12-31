@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -243,4 +244,139 @@ func TestOpeningStatusReturnsBeforeSessionCheckCompletes(t *testing.T) {
 	}
 	releaseCheck()
 	waitForSessionCheckIdle(t, d)
+}
+
+func TestReplacementWaitsForCleanupAndRechecksSession(t *testing.T) {
+	d := New(config.DefaultConfig(), api.NewClient(&api.Session{UID: "u", AccessToken: "test"}), nil)
+	defer d.cancel()
+	d.vpnInfo = &api.VPNInfoResponse{}
+	d.serverList = []api.LogicalServer{{Name: "FR#2", Status: 1, Servers: []api.PhysicalServer{{Status: 1}}}}
+	ctx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	d.attemptServer = &api.LogicalServer{Name: "DE#1"}
+	d.attemptCancel = cancel
+	d.connectMu.Lock()
+	done := make(chan *ipc.Response, 1)
+	go func() { done <- d.cmdConnect(ipc.MarshalData(ipc.ConnectParams{Server: "FR#2"})) }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		d.connectMu.Unlock()
+		t.Fatal("pending connection was not cancelled")
+	}
+	select {
+	case r := <-done:
+		if !r.OK {
+			d.connectMu.Unlock()
+			t.Fatal(r.Error)
+		}
+	case <-time.After(time.Second):
+		d.connectMu.Unlock()
+		t.Fatal("IPC acknowledgement blocked behind cleanup")
+	}
+	d.client.SetSession("", "", "")
+	d.connectMu.Unlock()
+	deadline := time.Now().Add(time.Second)
+	for {
+		d.mu.RLock()
+		pending, result := d.attemptServer, d.attemptError
+		d.mu.RUnlock()
+		if pending == nil {
+			if result != "not authenticated" {
+				t.Fatalf("replacement skipped post-cleanup authentication: %q", result)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement blocked after cleanup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStartupWaitsAndDisconnectCancelsQueuedWorker(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Connection.AutoConnect = true
+	d := New(cfg, api.NewClient(&api.Session{UID: "fixture", AccessToken: "fixture"}), nil)
+	defer d.cancel()
+	d.vpnInfo = &api.VPNInfoResponse{}
+	d.serverList = []api.LogicalServer{{Name: "FR#2", Status: 1, Servers: []api.PhysicalServer{{Status: 1}}}}
+	d.controlMu.Lock()
+	d.connectMu.Lock()
+	auto := make(chan struct{})
+	go func() { defer close(auto); d.doAutoConnect() }()
+	select {
+	case <-auto:
+		d.controlMu.Unlock()
+		d.connectMu.Unlock()
+		t.Fatal("startup discarded while saving settings")
+	case <-time.After(20 * time.Millisecond):
+	}
+	d.controlMu.Unlock()
+	select {
+	case <-auto:
+	case <-time.After(time.Second):
+		d.connectMu.Unlock()
+		t.Fatal("startup waited on previous connection cleanup")
+	}
+	d.mu.Lock()
+	cancel := d.attemptCancel
+	if cancel == nil {
+		d.mu.Unlock()
+		d.connectMu.Unlock()
+		t.Fatal("no auto connection scheduled")
+	}
+	cancelled := make(chan struct{})
+	d.attemptCancel = func() { cancel(); close(cancelled) }
+	d.mu.Unlock()
+	done := make(chan *ipc.Response, 1)
+	go func() { done <- d.cmdDisconnect() }()
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		d.connectMu.Unlock()
+		t.Fatal("disconnect could not cancel queued attempt")
+	}
+	d.connectMu.Unlock()
+	if r := <-done; !r.OK {
+		t.Fatal(r.Error)
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.attemptServer != nil || d.conn != nil || d.attemptError != "" {
+		t.Fatal("queue was not cleared")
+	}
+}
+
+func TestManualDisconnectBeforeStartup(t *testing.T) {
+	for _, mode := range []string{"best", "last-connected"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Connection.KillSwitch = false
+			cfg.Server.LastServer = "FR#1"
+			if err := cfg.Connection.SetAutoConnectMode(mode); err != nil {
+				t.Fatal(err)
+			}
+			client := api.NewClient(&api.Session{UID: "fixture", AccessToken: "fixture"})
+			d := New(cfg, client, nil)
+			defer d.cancel()
+			if r := d.cmdDisconnect(); !r.OK {
+				t.Fatal(r.Error)
+			}
+			d.vpnInfo = &api.VPNInfoResponse{}
+			d.serverList = []api.LogicalServer{{Name: "FR#1", Status: 1, Servers: []api.PhysicalServer{{Status: 1}}}}
+			d.connectMu.Lock()
+			defer d.connectMu.Unlock()
+			defer d.cancelAttempt()
+			d.doAutoConnect()
+			if d.attemptServer != nil {
+				t.Fatal("startup ignored a manual disconnect in the restored session")
+			}
+			client.SetSession("other", "fixture", "")
+			d.doAutoConnect()
+			if d.attemptServer == nil {
+				t.Fatal("manual intent leaked into a new session")
+			}
+		})
+	}
 }

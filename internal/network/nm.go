@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/godbus/dbus/v5"
@@ -20,11 +21,15 @@ type NMBackend struct {
 }
 
 func NewNMBackend() (*NMBackend, error) {
-	conn, err := dbus.SystemBus()
+	conn, err := systemBus()
 	if err != nil {
 		return nil, fmt.Errorf("connect to system D-Bus: %w", err)
 	}
-	resolved := isServiceActive(conn, "org.freedesktop.resolve1")
+	names, err := serviceNames(conn)
+	if err != nil {
+		return nil, err
+	}
+	resolved := slices.Contains(names, "org.freedesktop.resolve1")
 	return &NMBackend{conn: conn, resolved: resolved}, nil
 }
 
@@ -99,7 +104,7 @@ func (b *NMBackend) VerifyDNS() error {
 
 func (b *NMBackend) reload() error {
 	nm := b.conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
-	return nm.Call("org.freedesktop.NetworkManager.Reload", 0, uint32(0)).Err
+	return busCall(nm, "org.freedesktop.NetworkManager.Reload", uint32(0)).Err
 }
 
 func (b *NMBackend) revertConfD() error {

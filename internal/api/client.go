@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -72,12 +74,12 @@ type Client struct {
 	// Guarded by mu.
 	rateLimitedUntil time.Time
 
-	// refreshMu single-flights /auth/refresh. Proton's refresh tokens are
+	// refreshSlot single-flights /auth/refresh. Proton's refresh tokens are
 	// single-use and rotate on every successful refresh, so two concurrent
 	// refreshes race: the loser replays an already-rotated token, which
 	// Proton treats as token reuse (a session-compromise signal) and which
 	// counts hard against the per-account auth limits.
-	refreshMu sync.Mutex
+	refreshSlot *semaphore.Weighted
 	// Serialize refresh persistence with session replacement, without
 	// blocking logout on network I/O. Acquire before mu.
 	sessionCommit sync.Mutex
@@ -136,6 +138,7 @@ func (c *Client) RestoreSession(s Session) {
 func NewClient(session *Session) *Client {
 	c := &Client{
 		baseURL:     DefaultBaseURL,
+		refreshSlot: semaphore.NewWeighted(1),
 		pinnedHosts: make(map[string][]string),
 	}
 
@@ -659,10 +662,12 @@ func (c *Client) doSingleRequestOnceAuth(ctx context.Context, method, path strin
 // refresh. Two concurrent refreshes mean the loser replays an already
 // rotated token, which Proton treats as token reuse — it can invalidate
 // the whole session and counts against per-account auth rate limits.
-// This mutex makes refresh single-flight per client.
+// Waiting behind another request must not delay cancellation of a tunnel.
 func (c *Client) refreshTokens(ctx context.Context, staleToken string) error {
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	if err := c.refreshSlot.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.refreshSlot.Release(1)
 
 	c.mu.RLock()
 	refreshToken := c.refreshToken

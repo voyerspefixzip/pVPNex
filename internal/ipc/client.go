@@ -291,3 +291,35 @@ func settingsResponseResult(resp *Response) (saved bool, err error) {
 	}
 	return true, nil
 }
+
+// Settings returns the daemon's current snapshot, including server history.
+func (c *Client) Settings() (*config.Config, error) {
+	r, err := c.Do("settings", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !r.OK {
+		return nil, fmt.Errorf("%s", r.Error)
+	}
+	var cfg config.Config
+	if err := json.Unmarshal(r.Data, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// Favorites retrieves only the fields used when browsing servers.
+func (c *Client) Favorites() (*FavoritesData, error) {
+	r, err := c.Do("favorites", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !r.OK {
+		return nil, fmt.Errorf("%s", r.Error)
+	}
+	var data FavoritesData
+	if err := json.Unmarshal(r.Data, &data); err != nil {
+		return nil, err
+	}
+	return &data, nil
+}

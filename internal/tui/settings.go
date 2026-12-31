@@ -35,7 +35,7 @@ var settingItems = []settingItem{
 	{label: "settings.port_forwarding", key: "port_forwarding", kind: "bool"},
 	{label: "settings.netshield", key: "netshield", kind: "choice", choices: []string{"settings.netshield_off", "settings.netshield_malware", "settings.netshield_all"}},
 	{label: "settings.reconnect", key: "reconnect", kind: "bool"},
-	{label: "settings.auto_connect", key: "auto_connect", kind: "bool"},
+	{label: "settings.auto_connect", key: "auto_connect", kind: "choice", choices: []string{"settings.off", "settings.auto_best", "settings.auto_last"}},
 	{label: "settings.dns", key: "dns", kind: "dns"},
 	{label: "settings.language", key: "language", kind: "choice"},
 	{label: "", key: "separator", kind: "separator"},
@@ -133,7 +133,9 @@ func restorePreferences(cfg, baseline *config.Config) {
 	if cfg == nil || baseline == nil {
 		return
 	}
+	server := cfg.Server
 	*cfg = *copyPreferences(baseline)
+	cfg.Server = server
 	i18n.SetLanguage(cfg.UI.Language)
 }
 
@@ -182,7 +184,7 @@ func NewSettingsModel() SettingsModel { return SettingsModel{} }
 func (m *SettingsModel) SetSize(w, h int) { m.width = w; m.height = h }
 
 // InputFocused reports whether a text field inside Settings currently has
-// focus. While it does, the global 1/2/3 tab shortcuts in app.go must not
+// focus. While it does, the global 1/2/3/4 tab shortcuts in app.go must not
 // consume key presses (issue #3).
 func (m SettingsModel) InputFocused() bool {
 	return m.busy || m.confirm != "" || m.dnsEditing || m.langPicking
@@ -213,7 +215,7 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 		if msg.merged != nil {
 			restorePreferences(cfg, msg.merged)
 		}
-		featuresChanged := cfg != nil && m.baseline != nil && m.baseline.Features != cfg.Features
+		featuresChanged := cfg != nil && m.baseline != nil && reconnectRequired(m.baseline, cfg)
 		if cfg != nil {
 			m.baseline = copyPreferences(cfg)
 		}
@@ -300,7 +302,7 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 			m.applyErr = nil
 		case "s":
 			if cfg != nil && dc != nil {
-				if !cfg.Connection.KillSwitch && m.baseline != nil && m.baseline.Features != cfg.Features {
+				if !cfg.Connection.KillSwitch && m.baseline != nil && reconnectRequired(m.baseline, cfg) {
 					m.confirm = "save_features"
 					return m, nil
 				}
@@ -343,6 +345,10 @@ func (m *SettingsModel) moveCursor(dir int) {
 			m.cursor = len(settingItems) - 1
 		}
 	}
+}
+
+func reconnectRequired(before, next *config.Config) bool {
+	return before.Features != next.Features || before.Connection.Protocol != next.Connection.Protocol
 }
 
 func (m SettingsModel) savePreferences(cfg *config.Config, dc *ipc.Client) (SettingsModel, tea.Cmd) {
@@ -496,7 +502,18 @@ func (m *SettingsModel) toggleSetting(cfg *config.Config) {
 	case "reconnect":
 		cfg.Connection.Reconnect = !cfg.Connection.Reconnect
 	case "auto_connect":
-		cfg.Connection.AutoConnect = !cfg.Connection.AutoConnect
+		m.adjustSetting(cfg, 1)
+	}
+}
+
+func autoIndex(c config.ConnectionConfig) int {
+	switch c.AutoConnectMode() {
+	case "best":
+		return 1
+	case "last-connected":
+		return 2
+	default:
+		return 0
 	}
 }
 
@@ -509,6 +526,9 @@ func (m *SettingsModel) adjustSetting(cfg *config.Config, dir int) {
 		return
 	}
 	switch item.key {
+	case "auto_connect":
+		modes := []string{"off", "best", "last-connected"}
+		_ = cfg.Connection.SetAutoConnectMode(modes[(autoIndex(cfg.Connection)+dir+3)%3])
 	case "lan":
 		cfg.Firewall.SetLANMode((cfg.Firewall.LANMode() + dir + 3) % 3)
 	case "netshield":
@@ -808,7 +828,7 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 	case "reconnect":
 		return boolValue(cfg.Connection.Reconnect)
 	case "auto_connect":
-		return boolValue(cfg.Connection.AutoConnect)
+		return choiceValue(autoIndex(cfg.Connection), item.choices)
 	case "dns":
 		if editing {
 			cursor := lipgloss.NewStyle().Foreground(ColorAccent).Render("|")

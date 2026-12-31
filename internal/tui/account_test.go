@@ -46,7 +46,7 @@ func TestAccountRow_PopulatedInStandaloneMode(t *testing.T) {
 	app.width, app.height = 80, 24
 	app.vpnInfo = &api.VPNInfoResponse{VPN: api.VPNInfo{PlanTitle: "Proton Unlimited", MaxTier: 2}}
 
-	m, _ := app.Update(runeKey('3'))
+	m, _ := app.Update(runeKey('4'))
 	got := m.(App)
 
 	row := accountRow(t, got.settings, cfg)
@@ -75,7 +75,7 @@ func TestAccountRow_SaysNotLoggedInWhenThereIsNoSession(t *testing.T) {
 	app.daemonMode = false
 	app.width, app.height = 80, 24
 
-	m, _ := app.Update(runeKey('3'))
+	m, _ := app.Update(runeKey('4'))
 	row := accountRow(t, m.(App).settings, cfg)
 	if !strings.Contains(row, "not logged in") {
 		t.Errorf("expected 'not logged in' with no session, got %q", row)
